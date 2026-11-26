@@ -557,6 +557,54 @@
       gap: 16px;
     }
 
+    .status-switch {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .status-switch input {
+      position: absolute;
+      opacity: 0;
+      width: 1px;
+      height: 1px;
+      pointer-events: none;
+    }
+    .status-switch-track {
+      position: relative;
+      flex: 0 0 auto;
+      width: 40px;
+      height: 22px;
+      border-radius: 999px;
+      background: var(--border-hover);
+      border: 1px solid var(--border);
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .status-switch-track::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+      transition: transform 0.15s;
+    }
+    .status-switch input:checked + .status-switch-track {
+      background: var(--success);
+      border-color: var(--success);
+    }
+    .status-switch input:checked + .status-switch-track::after { transform: translateX(18px); }
+    .status-switch input:focus-visible + .status-switch-track { box-shadow: 0 0 0 3px var(--accent-subtle); }
+    .status-switch input:disabled + .status-switch-track { opacity: 0.5; cursor: wait; }
+    .status-switch-label { font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+    .status-switch input:checked ~ .status-switch-label { color: var(--success); }
+    .form-group .status-switch { min-height: 46px; }
+
     .form-help {
       font-size: 12px;
       color: var(--text-tertiary);
@@ -2727,7 +2775,7 @@
         <div class="form-group"><label class="form-label">Base URL</label><input id="providerChannelBaseUrl" class="form-input" placeholder="https://example.com/v1" /></div>
         <div class="form-group"><label class="form-label">API Key</label><input id="providerChannelApiKey" type="password" class="form-input" placeholder="编辑已有渠道时留空则不更换" /></div>
         <div class="form-row">
-          <div class="form-group"><label class="form-label">状态</label><select id="providerChannelStatus" class="form-select"><option value="active">active</option><option value="disabled">disabled</option></select></div>
+          <div class="form-group"><label class="form-label" for="providerChannelStatus">状态</label><label class="status-switch"><input type="checkbox" id="providerChannelStatus" role="switch" checked onchange="syncStatusSwitchLabel(this)" /><span class="status-switch-track"></span><span class="status-switch-label">启用</span></label></div>
           <div class="form-group"><label class="form-label">账号指纹</label><input id="providerChannelFingerprint" class="form-input" placeholder="acct_xxx / org_xxx" /></div>
         </div>
         <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px">
@@ -5441,7 +5489,7 @@
               <td><div class="text-sm text-muted">${escapeHtml((channel.capabilities || []).join(', ') || '全部')}</div><div class="text-sm text-muted">${escapeHtml(channel.cost_tier || '')}</div></td>
               <td><div><strong>1H ${formatMoney(billing.last_1h_cents || 0)}</strong> · 4H ${formatMoney(billing.last_4h_cents || 0)}</div><div class="text-sm text-muted">今天 ${formatMoney(billing.today_cents || 0)} · 24H ${formatMoney(billing.last_24h_cents || 0)}</div></td>
               <td><div>${cooling ? `<span class="badge badge-warning">冷却 ${cooling}s</span>` : '<span class="badge badge-success">可调度</span>'}</div><div class="text-sm text-muted">${escapeHtml(channel.provider_account_fingerprint || runtime.memory_last_error_code || '-')}</div></td>
-              <td><span class="badge ${channelBadgeClass(channel.status)}">${escapeHtml(channel.status || '-')}</span><div class="text-sm text-muted">${Number(channel.route_count || 0)} routes</div></td>
+              <td><label class="status-switch" title="点击切换启用 / 停用"><input type="checkbox" role="switch" ${channel.status === 'active' ? 'checked' : ''} onchange="toggleProviderChannelStatus('${escapeHtml(channel.id)}', this)" /><span class="status-switch-track"></span><span class="status-switch-label">${channel.status === 'active' ? '启用' : '停用'}</span></label><div class="text-sm text-muted">${Number(channel.route_count || 0)} routes</div></td>
               <td>
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
                   <button class="btn btn-sm btn-secondary" onclick="openProviderChannelModal('${escapeHtml(channel.id)}')">编辑</button>
@@ -5546,7 +5594,9 @@
       document.getElementById('providerChannelAuthStyle').value = channel.auth_style || 'bearer';
       document.getElementById('providerChannelBaseUrl').value = channel.base_url || '';
       document.getElementById('providerChannelApiKey').value = '';
-      document.getElementById('providerChannelStatus').value = channel.status || 'active';
+      const statusSwitch = document.getElementById('providerChannelStatus');
+      statusSwitch.checked = (channel.status || 'active') === 'active';
+      syncStatusSwitchLabel(statusSwitch);
       document.getElementById('providerChannelFingerprint').value = channel.provider_account_fingerprint || '';
       document.getElementById('providerChannelPriority').value = Number(channel.priority ?? 0);
       document.getElementById('providerChannelWeight').value = Number(channel.weight ?? 1);
@@ -5570,7 +5620,7 @@
         channel_type: document.getElementById('providerChannelType').value,
         base_url: document.getElementById('providerChannelBaseUrl').value.trim(),
         auth_style: document.getElementById('providerChannelAuthStyle').value,
-        status: document.getElementById('providerChannelStatus').value,
+        status: document.getElementById('providerChannelStatus').checked ? 'active' : 'disabled',
         priority: Number(document.getElementById('providerChannelPriority').value || 0),
         weight: Number(document.getElementById('providerChannelWeight').value || 1),
         allowed_fails: Number(document.getElementById('providerChannelAllowedFails').value || 3),
@@ -5626,6 +5676,41 @@
       } catch (e) {
         console.error(e);
         toast('操作失败', 'error');
+      }
+    }
+
+    function syncStatusSwitchLabel(input) {
+      const label = input.closest('.status-switch')?.querySelector('.status-switch-label');
+      if (label) label.textContent = input.checked ? '启用' : '停用';
+    }
+
+    async function toggleProviderChannelStatus(channelId, input) {
+      const nextStatus = input.checked ? 'active' : 'disabled';
+      const channel = providerChannelCache.find(item => item.id === channelId) || {};
+      if (nextStatus === 'disabled' && !confirm(`停用渠道 ${channel.name || channelId}？停用后它的 ${Number(channel.route_count || 0)} 条 route 都不再接流量。`)) {
+        input.checked = true;
+        return;
+      }
+      syncStatusSwitchLabel(input);
+      input.disabled = true;
+      try {
+        const r = await fetch(`/admin/provider-channels/${encodeURIComponent(channelId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...adminHeaders() },
+          body: JSON.stringify({ status: nextStatus }),
+        });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.detail || '切换状态失败');
+        toast(nextStatus === 'active' ? '渠道已启用' : '渠道已停用', 'success');
+        await loadProviderChannels();
+        loadAnalytics();
+      } catch (e) {
+        console.error(e);
+        input.checked = nextStatus !== 'active';
+        syncStatusSwitchLabel(input);
+        toast(e.message || '切换状态失败', 'error');
+      } finally {
+        input.disabled = false;
       }
     }
 
