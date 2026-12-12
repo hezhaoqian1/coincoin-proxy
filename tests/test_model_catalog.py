@@ -757,7 +757,7 @@ class ModelCatalogTests(unittest.TestCase):
                 self.assertAlmostEqual(cost, official_cost)
                 self.assertEqual(prices["tier"], "long_context" if is_long else "standard")
 
-    def test_checked_in_gpt_6_2_astra_and_sol_use_exact_models_and_official_prices(self) -> None:
+    def test_checked_in_gpt_6_2_and_6_3_models_use_exact_models_and_official_prices(self) -> None:
         from app.usage_buffer import calculate_token_cost
 
         settings.model_catalog_json = ""
@@ -768,6 +768,7 @@ class ModelCatalogTests(unittest.TestCase):
         expected = {
             "gpt-6.2-astra": (800, 4000, 40.0, 1000.0),
             "gpt-6.2-sol": (200, 1000, 10.0, 250.0),
+            "gpt-6.3-astra": (800, 4000, 40.0, 1000.0),
         }
         for model_id, (input_price, output_price, cached_price, write_price) in expected.items():
             for endpoint in ("chat/completions", "responses"):
