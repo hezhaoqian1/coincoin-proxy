@@ -98,6 +98,14 @@ class _FakeUpstreamResponse:
         self._closed = True
 
 
+class _FakeAlphaSearchResponse(_FakeUpstreamResponse):
+    """A non-streamed upstream response read through `.content`."""
+
+    @property
+    def content(self) -> bytes:
+        return self.text.encode("utf-8")
+
+
 class _FakeEventStreamResponse:
     def __init__(self, lines, status_code: int = 200, headers: dict | None = None) -> None:
         self._lines = list(lines)
@@ -6761,6 +6769,293 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()["model"], "text-embedding-3-small")
         self.assertEqual(upstream_client.calls[0]["url"], "https://fallback.example/v1/embeddings")
         self.assertEqual(upstream_client.calls[0]["json"]["model"], "text-embedding-3-small")
+
+
+    # --- /alpha/search (Codex web search) ---------------------------------
+
+    def _set_alpha_search_channels(self, count: int) -> None:
+        channels = []
+        routes = []
+        for index in range(count):
+            channel_id = f"ch_search_{index}"
+            channels.append(
+                ProviderChannelSnapshot(
+                    channel_id=channel_id,
+                    provider_platform="sub2api",
+                    base_url=f"https://search-{index}.example",
+                    api_key=f"search-key-{index}",
+                    auth_style="bearer",
+                    priority=index * 5,
+                    allowed_fails=99,
+                    cooldown_seconds=30,
+                )
+            )
+            routes.append(
+                ModelChannelRouteSnapshot(
+                    route_id=f"mcr_search_{index}",
+                    public_model_id="gpt-5.5",
+                    endpoint="responses",
+                    channel_id=channel_id,
+                )
+            )
+        channel_router.set_snapshot(channels, routes)
+
+    async def _post_alpha_search(self, upstream_client, body, path="/v1/alpha/search"):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            with patch.object(proxy_module, "authorize_request", AsyncMock(return_value=self.fake_user)), patch.object(
+                proxy_module,
+                "get_http_client",
+                AsyncMock(return_value=upstream_client),
+            ), patch.object(proxy_module.usage_buffer, "add", AsyncMock()) as add_usage:
+                response = await client.post(
+                    path,
+                    headers={"Authorization": "Bearer sk_cc_test"},
+                    json=body,
+                )
+        return response, add_usage
+
+    async def test_alpha_search_forwards_search_and_bills_one_call(self) -> None:
+        self._set_alpha_search_channels(1)
+        upstream_client = _RecordingClient(
+            [_FakeAlphaSearchResponse({"output": "search result", "results": [{"url": "https://a.example"}]})]
+        )
+
+        response, add_usage = await self._post_alpha_search(
+            upstream_client,
+            {
+                "id": "search-session",
+                "model": "gpt-5.5",
+                "commands": {"search_query": [{"q": "news"}]},
+                "prompt_cache_key": "pck",
+                "prompt_cache_retention": "24h",
+                "store": False,
+            },
+            path="/v1/alpha/search?trace=1",
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"output": "search result", "results": [{"url": "https://a.example"}]})
+        self.assertEqual(len(upstream_client.calls), 1)
+        call = upstream_client.calls[0]
+        self.assertEqual(call["url"], "https://search-0.example/v1/alpha/search?trace=1")
+        self.assertEqual(call["headers"]["authorization"], "Bearer search-key-0")
+        self.assertEqual(
+            call["json"],
+            {"id": "search-session", "model": "gpt-5.5", "commands": {"search_query": [{"q": "news"}]}},
+        )
+        add_usage.assert_awaited_once()
+        usage = add_usage.await_args.kwargs
+        self.assertEqual(usage["endpoint"], "alpha/search")
+        self.assertEqual(usage["status_code"], 200)
+        self.assertEqual(usage["usage_unit_type"], "web_search_calls")
+        self.assertEqual(usage["usage_unit_count"], 1)
+        self.assertEqual(usage["cost_cents_override"], 1.0)
+        self.assertEqual(usage["retail_charge_cents_override"], 1.0)
+        self.assertEqual(usage["server_side_tool_usage_details"], {"web_search_calls": 1})
+        self.assertEqual(usage["channel_id"], "ch_search_0")
+
+    async def test_alpha_search_price_follows_setting(self) -> None:
+        original = settings.web_search_price_per_call_cents
+        settings.web_search_price_per_call_cents = 2.5
+        try:
+            self._set_alpha_search_channels(1)
+            upstream_client = _RecordingClient([_FakeAlphaSearchResponse({"output": "ok"})])
+            response, add_usage = await self._post_alpha_search(
+                upstream_client,
+                {"model": "gpt-5.5", "commands": {"search_query": [{"q": "news"}]}},
+            )
+        finally:
+            settings.web_search_price_per_call_cents = original
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(add_usage.await_args.kwargs["cost_cents_override"], 2.5)
+
+    async def test_alpha_search_moves_past_channels_without_search(self) -> None:
+        self._set_alpha_search_channels(3)
+        upstream_client = _RecordingClient(
+            [
+                _FakeAlphaSearchResponse({"error": {"message": "Not Found"}}, status_code=404),
+                _FakeAlphaSearchResponse("405 method not allowed", status_code=405, content_type="text/plain"),
+                _FakeAlphaSearchResponse({"output": "third"}),
+            ]
+        )
+
+        response, add_usage = await self._post_alpha_search(
+            upstream_client,
+            {"model": "gpt-5.5", "commands": {"search_query": [{"q": "news"}]}},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"output": "third"})
+        self.assertEqual(
+            [call["url"] for call in upstream_client.calls],
+            [
+                "https://search-0.example/v1/alpha/search",
+                "https://search-1.example/v1/alpha/search",
+                "https://search-2.example/v1/alpha/search",
+            ],
+        )
+        add_usage.assert_awaited_once()
+        usage = add_usage.await_args.kwargs
+        self.assertEqual(usage["channel_id"], "ch_search_2")
+        self.assertEqual(usage["fallback_from_channel_id"], "ch_search_0,ch_search_1")
+        self.assertEqual(usage["route_attempt"], 2)
+        self.assertEqual(usage["route_reason"], "channel_fallback:405")
+        self.assertEqual(usage["cost_cents_override"], 1.0)
+
+    async def test_alpha_search_moves_past_a_channel_rejecting_search_with_400(self) -> None:
+        self._set_alpha_search_channels(2)
+        upstream_client = _RecordingClient(
+            [
+                _FakeAlphaSearchResponse(
+                    {"error": {"message": "unsupported endpoint", "type": "invalid_request_error"}},
+                    status_code=400,
+                ),
+                _FakeAlphaSearchResponse({"output": "second"}),
+            ]
+        )
+
+        response, add_usage = await self._post_alpha_search(
+            upstream_client,
+            {"model": "gpt-5.5", "commands": {"search_query": [{"q": "news"}]}},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(upstream_client.calls), 2)
+        self.assertEqual(add_usage.await_args.kwargs["channel_id"], "ch_search_1")
+
+    async def test_alpha_search_request_scoped_error_is_not_retried_or_billed(self) -> None:
+        self._set_alpha_search_channels(2)
+        upstream_client = _RecordingClient(
+            [
+                _FakeAlphaSearchResponse(
+                    {"error": {"message": "This request was flagged.", "code": "cyber_policy"}},
+                    status_code=400,
+                ),
+            ]
+        )
+
+        response, add_usage = await self._post_alpha_search(
+            upstream_client,
+            {"model": "gpt-5.5", "commands": {"search_query": [{"q": "news"}]}},
+        )
+
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(len(upstream_client.calls), 1)
+        usage = add_usage.await_args.kwargs
+        self.assertEqual(usage["status_code"], 400)
+        self.assertEqual(usage["cost_cents_override"], 0.0)
+        self.assertEqual(usage["usage_unit_count"], 0)
+        self.assertIsNone(usage["server_side_tool_usage_details"])
+
+    async def test_alpha_search_returns_last_error_unbilled_when_every_channel_refuses(self) -> None:
+        self._set_alpha_search_channels(2)
+        upstream_client = _RecordingClient(
+            [
+                _FakeAlphaSearchResponse({"error": {"message": "Not Found"}}, status_code=404),
+                _FakeAlphaSearchResponse(
+                    {"error": {"message": "A required parameter is missing.", "code": "missing_required_parameter"}},
+                    status_code=400,
+                ),
+            ]
+        )
+
+        response, add_usage = await self._post_alpha_search(
+            upstream_client,
+            {"model": "gpt-5.5", "commands": {"search_query": [{"q": "news"}]}},
+        )
+
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["error"]["code"], "missing_required_parameter")
+        self.assertEqual(len(upstream_client.calls), 2)
+        usage = add_usage.await_args.kwargs
+        self.assertEqual(usage["cost_cents_override"], 0.0)
+        self.assertEqual(usage["status_code"], 400)
+
+    async def test_alpha_search_transport_error_moves_to_next_channel(self) -> None:
+        self._set_alpha_search_channels(2)
+        upstream_client = _RecordingClient(
+            [
+                httpx.ConnectError("connection refused"),
+                _FakeAlphaSearchResponse({"output": "second"}),
+            ]
+        )
+
+        response, add_usage = await self._post_alpha_search(
+            upstream_client,
+            {"model": "gpt-5.5", "commands": {"search_query": [{"q": "news"}]}},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(add_usage.await_args.kwargs["channel_id"], "ch_search_1")
+        self.assertEqual(add_usage.await_args.kwargs["cost_cents_override"], 1.0)
+
+    async def test_alpha_search_requires_model(self) -> None:
+        upstream_client = _RecordingClient([])
+
+        response, add_usage = await self._post_alpha_search(
+            upstream_client,
+            {"commands": {"search_query": [{"q": "news"}]}},
+        )
+
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["error"]["message"], "model is required")
+        self.assertEqual(upstream_client.calls, [])
+        add_usage.assert_not_awaited()
+
+    async def test_alpha_search_rejects_non_openai_models(self) -> None:
+        catalog = json.loads(settings.model_catalog_json)
+        catalog.setdefault("models", []).append(
+            {
+                "id": "claude-search-test",
+                "owned_by": "anthropic",
+                "provider_name": "Anthropic",
+                "provider_model": "claude-search-test",
+                "capabilities": ["chat/completions", "responses"],
+                "routing_mode": "direct",
+                "delivery_lane": "upstream_direct",
+                "upstream_model": "claude-search-test",
+                "upstream_url": "https://legacy.example/v1",
+                "api_key": "legacy-key",
+                "auth_style": "bearer",
+                "price_input_per_million": 500,
+                "price_output_per_million": 3000,
+            }
+        )
+        settings.model_catalog_json = json.dumps(catalog)
+        registry._initialized = False
+        registry.init_from_settings()
+        upstream_client = _RecordingClient([])
+
+        response, add_usage = await self._post_alpha_search(
+            upstream_client,
+            {"model": "claude-search-test", "commands": {"search_query": [{"q": "news"}]}},
+        )
+
+        self.assertEqual(response.status_code, 404, response.text)
+        self.assertEqual(upstream_client.calls, [])
+        add_usage.assert_not_awaited()
+
+    async def test_alpha_search_is_served_on_sub2api_paths(self) -> None:
+        for path in (
+            "/v1/alpha/search",
+            "/openai/v1/alpha/search",
+            "/alpha/search",
+            "/backend-api/codex/alpha/search",
+        ):
+            with self.subTest(path=path):
+                self._set_alpha_search_channels(1)
+                upstream_client = _RecordingClient([_FakeAlphaSearchResponse({"output": path})])
+                response, add_usage = await self._post_alpha_search(
+                    upstream_client,
+                    {"model": "gpt-5.5", "commands": {"search_query": [{"q": "news"}]}},
+                    path=path,
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json(), {"output": path})
+                self.assertEqual(upstream_client.calls[0]["url"], "https://search-0.example/v1/alpha/search")
+                add_usage.assert_awaited_once()
 
 
 if __name__ == "__main__":

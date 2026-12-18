@@ -41,8 +41,8 @@ from .proxy import (
     _translate_chat_response_to_responses,
     _sanitize_upstream_error_payload, _sanitize_upstream_error_text, _upstream_error_json_response,
     authenticate_user, authorize_request, authorize_workbench_request, extract_upstream_request_id,
-    filter_headers, get_http_client, get_stream_client, proxy_images_edits, proxy_images_generations,
-    proxy_responses, responses_health, _KEY_ID_ATTR,
+    filter_headers, get_http_client, get_stream_client, proxy_alpha_search, proxy_images_edits,
+    proxy_images_generations, proxy_responses, responses_health, _KEY_ID_ATTR,
     _channel_fallback_config, _channel_usage_kwargs, _record_channel_failure, _record_channel_success,
     _next_provider_or_system_fallback_config, _notify_fallback_exhausted, _should_try_channel_fallback,
     _is_local_pool_timeout, _record_upstream_transport_failure,
@@ -1191,6 +1191,11 @@ async def responses_alias_health():
 @router.post("/responses")
 async def responses_alias(request: Request, db: AsyncSession = Depends(get_db)):
     return await proxy_responses(request, db)
+
+
+@router.post("/alpha/search")
+async def alpha_search(request: Request, db: AsyncSession = Depends(get_db)):
+    return await proxy_alpha_search(request, db)
 
 
 @router.post("/images/generations")
