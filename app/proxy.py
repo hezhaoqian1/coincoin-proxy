@@ -4423,6 +4423,260 @@ async def proxy_responses(request: Request, db: AsyncSession = Depends(get_db)):
     return Response(content=str(data), status_code=upstream.status_code, headers=response_headers, media_type=content_type)
 
 
+# --- Codex standalone web search: /alpha/search -----------------------------
+# Ported from sub2api (service/openai_alpha_search.go and
+# handler/openai_alpha_search.go). The search request and its response pass
+# through untouched apart from the model name and the fields stripped below.
+# Only a 2xx is a search that happened, and it is billed per call; an error
+# is passed back unbilled.
+
+ALPHA_SEARCH_ENDPOINT = "alpha/search"
+# A search goes to the channels that serve the model's /responses.
+ALPHA_SEARCH_ROUTE_ENDPOINT = "responses"
+# Responses-only fields some clients add to a search request; ChatGPT's
+# alpha/search rejects them as unknown parameters.
+ALPHA_SEARCH_UNSUPPORTED_BODY_FIELDS = ("prompt_cache_key", "prompt_cache_retention", "store")
+# A search takes 20-40 s upstream; give up on a channel after this.
+ALPHA_SEARCH_READ_TIMEOUT_SECONDS = 180.0
+# Channels tried per search, the first included.
+ALPHA_SEARCH_MAX_CHANNEL_ATTEMPTS = 6
+ALPHA_SEARCH_USAGE_UNIT = "web_search_calls"
+ALPHA_SEARCH_BILLABLE_SKU = "web-search-call"
+
+
+def _build_alpha_search_upstream_url(base_url: str, query: str = "") -> str:
+    url = f"{_normalize_openai_base_url(base_url)}/alpha/search"
+    return f"{url}?{query}" if query else url
+
+
+def _alpha_search_error_fields(body: bytes) -> Tuple[str, str]:
+    """Return the lower-cased (code, message) of an upstream error body."""
+    try:
+        data = json.loads(body or b"")
+    except (TypeError, ValueError):
+        return "", bytes(body or b"")[:4000].decode("utf-8", errors="replace").lower()
+    if not isinstance(data, dict):
+        return "", ""
+    error = data.get("error")
+    if not isinstance(error, dict) and isinstance(data.get("response"), dict):
+        error = data["response"].get("error")
+    if not isinstance(error, dict):
+        return "", str(data.get("detail") or data.get("message") or "").lower()
+    return str(error.get("code") or "").strip().lower(), str(error.get("message") or "").lower()
+
+
+def _alpha_search_error_is_request_scoped(body: bytes) -> bool:
+    """An error that blames the request, so every channel would give it:
+    cyber_policy, or a context window overflow."""
+    code, message = _alpha_search_error_fields(body)
+    if code == "cyber_policy":
+        return True
+    for text in (code, message):
+        if "context_too_large" in text or "context_length_exceeded" in text:
+            return True
+        if "maximum context length" in text or "max context length" in text:
+            return True
+        exceeded = "exceed" in text or "too large" in text or "too long" in text
+        if exceeded and ("context window" in text or "context length" in text):
+            return True
+    return False
+
+
+def _alpha_search_should_try_next_channel(status_code: int, body: bytes) -> bool:
+    if _alpha_search_error_is_request_scoped(body):
+        return False
+    # 404/405: the channel has no standalone search endpoint. 400: an API-key
+    # relay may refuse only the search endpoint; the last 400 is still
+    # passed back when no channel takes the search.
+    if status_code in (400, 404, 405):
+        return True
+    if status_code in (401, 402, 403, 408, 429, 529):
+        return True
+    return status_code >= 500
+
+
+def _alpha_search_price_cents() -> float:
+    try:
+        return max(0.0, float(settings.web_search_price_per_call_cents))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+@router.post("/alpha/search")
+async def proxy_alpha_search(request: Request, db: AsyncSession = Depends(get_db)):
+    user = await authorize_request(request, db)
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return _openai_error_response("Failed to parse request body", code="invalid_json")
+    if not isinstance(payload, dict):
+        return _openai_error_response("Request body must be a JSON object", code="invalid_json")
+    note_request_payload(payload)
+
+    raw_model = payload.get("model")
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        return _openai_error_response("model is required", param="model", code="missing_model")
+    requested_model = raw_model.strip()
+    api_key_id = getattr(user, _KEY_ID_ATTR, "")
+    search_id = payload.get("id")
+    channel_affinity_key = build_channel_affinity_key(
+        user,
+        api_key_id,
+        ALPHA_SEARCH_ENDPOINT,
+        requested_model,
+        search_id if isinstance(search_id, str) else "",
+    )
+    try:
+        station_model = await resolve_station_model_for_user(
+            db,
+            user,
+            requested_model,
+            ALPHA_SEARCH_ROUTE_ENDPOINT,
+            channel_affinity_key=channel_affinity_key,
+        )
+        resolved_model = station_model.resolved_model if station_model else model_registry.resolve_public_model(
+            requested_model,
+            ALPHA_SEARCH_ROUTE_ENDPOINT,
+            channel_affinity_key=channel_affinity_key,
+        )
+    except Exception as exc:
+        return _model_resolution_error_response(exc)
+    (
+        resolved_model,
+        station_model,
+        _routing_override,
+        user_cache_read_multiplier_override,
+        _effective_provider_model,
+    ) = apply_user_overrides_to_resolution(user, resolved_model, station_model)
+    public_model = resolved_model.public_model
+    if str(getattr(public_model, "provider_name", "") or "").strip().lower() != "openai":
+        return _openai_error_response(
+            "Codex alpha search is only available for OpenAI models",
+            error_type="not_found_error",
+            param="model",
+            code="alpha_search_unsupported_model",
+            status_code=404,
+        )
+    display_model = station_model.display_model if station_model else public_model.public_id
+    used_cfg = resolved_model.backend
+    used_route_reason = resolved_model.route_reason
+
+    upstream_payload = {
+        key: value
+        for key, value in payload.items()
+        if key not in ALPHA_SEARCH_UNSUPPORTED_BODY_FIELDS and key != "model_provider"
+    }
+    query = request.url.query
+    client = await get_http_client()
+    timeout = _text_upstream_timeout(read_seconds=ALPHA_SEARCH_READ_TIMEOUT_SECONDS)
+    attempts = 0
+    upstream = None
+    upstream_body = b""
+    transport_error: Optional[BaseException] = None
+    attempt_ms = 0
+    started = time.monotonic()
+    while True:
+        attempts += 1
+        upstream_payload["model"] = used_cfg.model_id or requested_model
+        headers = _build_upstream_headers(used_cfg)
+        headers["accept"] = "application/json"
+        upstream_url = _build_alpha_search_upstream_url(used_cfg.upstream_url, query)
+        t0 = time.monotonic()
+        try:
+            upstream = await client.post(upstream_url, json=upstream_payload, headers=headers, timeout=timeout)
+            upstream_body = upstream.content
+            transport_error = None
+            reason = str(upstream.status_code)
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            if _is_local_pool_timeout(exc):
+                return _upstream_transport_error_response(exc)
+            upstream = None
+            transport_error = exc
+            reason = _record_upstream_transport_failure(used_cfg, exc)
+        attempt_ms = int((time.monotonic() - t0) * 1000)
+
+        if upstream is not None and upstream.status_code < 400:
+            break
+        if upstream is not None:
+            if not _alpha_search_should_try_next_channel(upstream.status_code, upstream_body):
+                break
+            if should_record_channel_failure(upstream.status_code):
+                _record_channel_failure(used_cfg, status_code=upstream.status_code)
+        if attempts >= ALPHA_SEARCH_MAX_CHANNEL_ATTEMPTS or await request.is_disconnected():
+            break
+        fallback_cfg = _next_channel_fallback_config(
+            public_model,
+            used_cfg,
+            ALPHA_SEARCH_ROUTE_ENDPOINT,
+            reason=reason,
+            channel_affinity_key=channel_affinity_key,
+        )
+        if fallback_cfg is None:
+            break
+        if resolved_model.lock_model_selection:
+            fallback_cfg = _channel_fallback_config(used_cfg, fallback_cfg, lock_model_selection=True)
+        used_cfg = fallback_cfg
+        used_route_reason = _channel_fallback_route_reason(reason)
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    succeeded = upstream is not None and 200 <= upstream.status_code < 300
+    price_cents = _alpha_search_price_cents() if succeeded else 0.0
+    if succeeded:
+        _record_channel_success(used_cfg, duration_ms=attempt_ms)
+    await usage_buffer.add(
+        user.id,
+        api_key_id=api_key_id,
+        requests=1,
+        endpoint=ALPHA_SEARCH_ENDPOINT,
+        model=display_model,
+        customer_model_alias=display_model,
+        provider_model=used_cfg.model_id or _effective_provider_model,
+        route_reason=used_route_reason,
+        duration_ms=duration_ms,
+        status_code=upstream.status_code if upstream is not None else _upstream_transport_status_code(transport_error),
+        usage_unit_type=ALPHA_SEARCH_USAGE_UNIT,
+        usage_unit_count=1 if succeeded else 0,
+        billable_sku=ALPHA_SEARCH_BILLABLE_SKU,
+        upstream_request_id=extract_upstream_request_id(upstream.headers) if upstream is not None else "",
+        cost_cents_override=price_cents,
+        retail_charge_cents_override=price_cents,
+        wholesale_cost_cents_override=price_cents if station_model is not None else None,
+        server_side_tool_usage_details={"web_search_calls": 1} if succeeded else None,
+        **_channel_usage_kwargs(used_cfg),
+        **usage_pricing_kwargs(
+            public_model,
+            station_model,
+            user_cache_read_multiplier_override=user_cache_read_multiplier_override,
+        ),
+    )
+
+    if upstream is None:
+        return _upstream_transport_error_response(transport_error)
+    response_headers = filter_headers(dict(upstream.headers))
+    response_headers.pop("content-length", None)
+    response_headers.pop("content-encoding", None)
+    content_type = upstream.headers.get("content-type") or "application/json"
+    if upstream.status_code < 400:
+        return Response(
+            content=upstream_body,
+            status_code=upstream.status_code,
+            headers=response_headers,
+            media_type=content_type,
+        )
+    try:
+        error_data: Any = json.loads(upstream_body or b"")
+    except (TypeError, ValueError):
+        error_data = bytes(upstream_body or b"").decode("utf-8", errors="replace")
+    logger.warning(
+        "alpha search upstream error status=%s channel=%s attempts=%s",
+        upstream.status_code,
+        getattr(used_cfg, "channel_id", ""),
+        attempts,
+    )
+    return _upstream_error_json_response(error_data, status_code=upstream.status_code, headers=response_headers)
+
+
 @router.post("/images/generations")
 async def proxy_images_generations(request: Request, db: AsyncSession = Depends(get_db)):
     user = await authorize_workbench_request(request, db)

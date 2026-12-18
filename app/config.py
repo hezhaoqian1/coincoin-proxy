@@ -202,6 +202,9 @@ class Settings(BaseSettings):
     # Default follows official GPT-5.5 API pricing: input $5/M, output $30/M.
     price_input_per_million: int = 500  # 单位：分/百万 tokens
     price_output_per_million: int = 3000  # 单位：分/百万 tokens
+    # Codex standalone web search (/alpha/search), cents per successful call.
+    # Default follows OpenAI's web search price, $10 per 1000 calls (as sub2api).
+    web_search_price_per_call_cents: float = 1.0
     
     # Billing mode: "balance" (扣余额) or "token_limit" (扣 token 额度) or "none" (不限制)
     billing_mode: str = "balance"
