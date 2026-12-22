@@ -1246,6 +1246,63 @@
       }
     },
     {
+      "id": "gpt-image-2.6",
+      "owned_by": "openai",
+      "provider_name": "OpenAI",
+      "provider_model": "gpt-image-2.6",
+      "capabilities": ["images/generations", "images/edits"],
+      "routing_mode": "route_only",
+      "delivery_lane": "route_only",
+      "upstream_model": "gpt-image-2.6",
+      "auth_style": "bearer",
+      "price_per_image_cents": 79.5,
+      "billable_sku": "openai-image-2.6",
+      "metadata": {
+        "tier": "preview",
+        "display_name": "GPT Image 2.6",
+        "upstream_billing_mode": "per_image",
+        "retail_price_basis": "Matches CoinCoin gpt-image-2 retail price on 2026-12-22"
+      }
+    },
+    {
+      "id": "gpt-image-2.6-flare",
+      "owned_by": "openai",
+      "provider_name": "OpenAI",
+      "provider_model": "gpt-image-2.6-flare",
+      "capabilities": ["images/generations", "images/edits"],
+      "routing_mode": "route_only",
+      "delivery_lane": "route_only",
+      "upstream_model": "gpt-image-2.6-flare",
+      "auth_style": "bearer",
+      "price_per_image_cents": 79.5,
+      "billable_sku": "openai-image-2.6-flare",
+      "metadata": {
+        "tier": "preview",
+        "display_name": "GPT Image 2.6 Flare",
+        "upstream_billing_mode": "per_image",
+        "retail_price_basis": "Matches CoinCoin gpt-image-2 retail price on 2026-12-22"
+      }
+    },
+    {
+      "id": "gpt-image-2.6-sunburst",
+      "owned_by": "openai",
+      "provider_name": "OpenAI",
+      "provider_model": "gpt-image-2.6-sunburst",
+      "capabilities": ["images/generations", "images/edits"],
+      "routing_mode": "route_only",
+      "delivery_lane": "route_only",
+      "upstream_model": "gpt-image-2.6-sunburst",
+      "auth_style": "bearer",
+      "price_per_image_cents": 79.5,
+      "billable_sku": "openai-image-2.6-sunburst",
+      "metadata": {
+        "tier": "preview",
+        "display_name": "GPT Image 2.6 Sunburst",
+        "upstream_billing_mode": "per_image",
+        "retail_price_basis": "Matches CoinCoin gpt-image-2 retail price on 2026-12-22"
+      }
+    },
+    {
       "id": "gpt-image-medium",
       "owned_by": "openai",
       "provider_name": "OpenAI",

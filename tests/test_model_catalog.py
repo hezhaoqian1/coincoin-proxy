@@ -602,6 +602,9 @@ class ModelCatalogTests(unittest.TestCase):
             for model_id in (
                 "gpt-image-2.5-flare",
                 "gpt-image-2.5-sunburst",
+                "gpt-image-2.6",
+                "gpt-image-2.6-flare",
+                "gpt-image-2.6-sunburst",
                 "gpt-image-medium",
             ):
                 with self.subTest(model=model_id):
