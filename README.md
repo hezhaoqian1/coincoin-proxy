@@ -94,7 +94,7 @@ See [`docs/usage-quota-infra.md`](./docs/usage-quota-infra.md).
 
 - **Chat Completions compatibility**: `/v1/chat/completions` with streaming, tools, function calling, and OpenAI-shaped responses.
 - **Embeddings**: `/v1/embeddings` with the public `text-embedding-3-small` alias.
-- **Image generation and editing**: `/v1/images/generations`, `/v1/images/edits`, and async `/v1/image-jobs/generations`. `gpt-image-2` remains the default; `gpt-image-2.5` is available as an explicit alias and defaults to **$0.80 per output image** through its independent upstream per-image setting.
+- **Image generation and editing**: `/v1/images/generations`, `/v1/images/edits`, and async `/v1/image-jobs/generations`. `gpt-image-2` remains the default; `gpt-image-2.5` is available as an explicit alias and defaults to **$0.80 per output image** through its independent upstream per-image setting. `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.6`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` and `gpt-image-medium` default to **$0.795 per output image** and need an active channel route.
 - **Images inside GPT conversations**: GPT text models on `/v1/responses` accept the `image_generation` tool; pictures are made through the image channels and billed per image. See the [image channel runbook](./docs/operations/image-channels-runbook.md).
 - **Slow image connection protection**: synchronous image JSON responses emit JSON-safe whitespace heartbeats so idle network intermediaries can keep the connection open while the upstream finishes.
 - **Usage accounting**: input/output token units, image units, job costs, balance, and request history.
