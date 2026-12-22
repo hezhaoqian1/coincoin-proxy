@@ -22,6 +22,7 @@ from .anthropic_adapter import (
     ensure_claude_code_upstream_headers,
     is_anthropic_compatible_config,
 )
+from .channel_router import is_model_missing
 from .proxy import (
     _build_upstream_headers,
     _KEY_ID_ATTR,
@@ -1647,7 +1648,7 @@ async def anthropic_messages(request: Request, db: AsyncSession = Depends(get_db
                     )
                 fallback_cfg = (
                     _select_fallback(used_cfg, str(status_code))
-                    if _is_messages_fallback_status(status_code)
+                    if _is_messages_fallback_status(status_code) or is_model_missing(status_code, error_body)
                     else None
                 )
                 await _record_failed_attempt(
@@ -2128,7 +2129,7 @@ async def anthropic_messages(request: Request, db: AsyncSession = Depends(get_db
                 )
             fallback_cfg = (
                 _select_fallback(used_cfg, str(status_code))
-                if _is_messages_fallback_status(status_code)
+                if _is_messages_fallback_status(status_code) or is_model_missing(status_code, error_body)
                 else None
             )
             await _record_failed_attempt(

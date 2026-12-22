@@ -47,6 +47,8 @@ datayes 在其网关（`aladdin-llm-proxy`，出口 IP 47.116.112.194，直连 `
 | #73 | `/v1/messages` 上游返回 ≥400 时，记录状态码和报错前 300 字节（日志关键字 `returned <status> on /v1/messages`） |
 | #74 | 超限识别补充 `exceeds the context limit`（kedaya）和 `input is too long`；新增本文档 |
 
+**通道没有这个模型时切换通道**：上游返回 404，或 400 且报错写明 `model_not_found`、`no available channel` 等，说明这个通道没有该模型，三个文本接口（流式和非流式）都会换下一个通道。规则在 `app/channel_router.py` 的 `is_model_missing`。这类失败不计入通道健康度，因为同一通道的其他模型可能正常；客户引用了不存在的响应、条目或文件时不切换；所有通道都没有该模型才把 404 返回给客户。查看方法：`route_reason='channel_fallback:404'`。
+
 识别规则在 `app/upstream_errors.py` 的 `is_context_window_error`。JSON 报错只看结构化字段（`error.message`、`error.code`、`message`、`detail` 等），避免把回显的请求内容误判成超限。
 
 ## 4. 线上配置（两个站：`coincoin-proxy` 主站、`通联专属` datayes）

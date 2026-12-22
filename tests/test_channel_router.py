@@ -3,7 +3,9 @@ import time
 import unittest
 from types import SimpleNamespace
 
-from app.channel_router import ChannelRouter, ModelChannelRouteSnapshot, ProviderChannelSnapshot, channel_router
+from app.channel_router import (
+    ChannelRouter, ModelChannelRouteSnapshot, ProviderChannelSnapshot, channel_router, is_model_missing, should_record_failure,
+)
 from app.config import settings
 from app.router import ModelCapabilityError, registry
 
@@ -303,6 +305,32 @@ class ChannelRouterTests(unittest.TestCase):
 
         self.assertIsNotNone(choice)
         self.assertEqual(choice.channel_id, "ch_backup")
+
+
+class ModelMissingTests(unittest.TestCase):
+    def test_channel_without_the_model_is_recognised(self):
+        for status, body in (
+            (404, b'{"error":{"message":"Model \\"gpt-x\\" is not supported by any configured account in this group","type":"model_not_found"}}'),
+            (404, '{"error":{"code":"model_not_found","message":"Model gpt-x is not available for this group"}}'),
+            (404, "<html><title>404 Not Found</title></html>"),
+            (404, b""),
+            (400, '{"error":{"message":"No available channel for model gpt-x"}}'),
+        ):
+            with self.subTest(status=status, body=body):
+                self.assertTrue(is_model_missing(status, body))
+        self.assertFalse(should_record_failure(404))
+
+    def test_caller_errors_are_not_a_missing_model(self):
+        for status, body in (
+            (400, '{"error":{"message":"Invalid value for reasoning.effort"}}'),
+            (404, '{"error":{"message":"Previous response with id resp_1 not found","code":"previous_response_not_found"}}'),
+            (404, '{"error":{"message":"Item with id rs_1 not found. Items are not persisted when store is false."}}'),
+            (404, '{"error":{"message":"No such File object: file-1"}}'),
+            (200, "model_not_found"),
+            (500, "model_not_found"),
+        ):
+            with self.subTest(status=status, body=body):
+                self.assertFalse(is_model_missing(status, body))
 
 
 class RegistryChannelRouteTests(unittest.TestCase):

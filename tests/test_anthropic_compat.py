@@ -3084,26 +3084,10 @@ class AnthropicCompatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(add_usage.await_args_list[0].kwargs["status_code"], 524)
         self.assertEqual(add_usage.await_args_list[1].kwargs["channel_id"], "ch_backup")
 
-    async def test_messages_does_not_fallback_on_404_model_error(self):
+    async def _post_messages_with_404(self, responses):
         self._configure_anthropic_fallback_channels()
-        fake_user = SimpleNamespace(id="u_test", status="active", _api_key_id="k_404_no_fallback")
-        client = _RecordingClient(
-            [
-                _FakeUpstreamResponse({"error": {"message": "model unsupported"}}, status_code=404),
-                _FakeUpstreamResponse(
-                    {
-                        "id": "msg_backup_should_not_run",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-backup",
-                        "content": [{"type": "text", "text": "unexpected"}],
-                        "stop_reason": "end_turn",
-                        "usage": {"input_tokens": 4, "output_tokens": 1},
-                    }
-                ),
-            ]
-        )
-
+        fake_user = SimpleNamespace(id="u_test", status="active", _api_key_id="k_404_fallback")
+        client = _RecordingClient(responses)
         with (
             patch.object(anthropic_module, "authorize_request", AsyncMock(return_value=fake_user)),
             patch.object(anthropic_module, "get_http_client", AsyncMock(return_value=client)),
@@ -3119,13 +3103,81 @@ class AnthropicCompatTests(unittest.IsolatedAsyncioTestCase):
                         "messages": [{"role": "user", "content": "Reply with exactly OK"}],
                     },
                 )
+        return response, client, [call.kwargs for call in add_usage.await_args_list]
+
+    async def test_messages_falls_back_when_channel_lacks_the_model(self):
+        response, client, logs = await self._post_messages_with_404(
+            [
+                _FakeUpstreamResponse({"error": {"message": "model unsupported"}}, status_code=404),
+                _FakeUpstreamResponse(
+                    {
+                        "id": "msg_backup_404",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-backup",
+                        "content": [{"type": "text", "text": "OK"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 4, "output_tokens": 1},
+                    }
+                ),
+            ]
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual((logs[0]["status_code"], logs[0]["request_log_only"]), (404, True))
+        self.assertEqual(logs[1]["channel_id"], "ch_backup")
+        # The channel's other models still work, so it stays in rotation.
+        self.assertFalse(channel_router.channel_state("ch_primary").get("failures"))
+
+    async def test_messages_returns_404_once_every_channel_lacks_the_model(self):
+        missing = {"error": {"message": "model unsupported"}}
+        response, client, logs = await self._post_messages_with_404(
+            [_FakeUpstreamResponse(missing, status_code=404), _FakeUpstreamResponse(missing, status_code=404)]
+        )
 
         self.assertEqual(response.status_code, 404, response.text)
-        self.assertEqual(len(client.calls), 1)
-        failure = add_usage.await_args.kwargs
-        self.assertEqual(failure["status_code"], 404)
-        self.assertEqual(failure["requests"], 1)
-        self.assertFalse(failure["request_log_only"])
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual([log["requests"] for log in logs], [0, 1])
+
+    async def test_streaming_messages_falls_back_when_channel_lacks_the_model(self):
+        self._configure_anthropic_fallback_channels()
+        fake_user = SimpleNamespace(id="u_test", status="active", _api_key_id="k_stream_404")
+        stream_client = _RecordingStreamClient(
+            [
+                _FakeEventStreamResponse([], status_code=404, body='{"error":{"type":"model_not_found"}}'),
+                _FakeAnthropicEventStreamResponse(
+                    [
+                        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_backup_stream","type":"message","role":"assistant","model":"claude-backup","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":4,"output_tokens":0}}}',
+                        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+                        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}',
+                        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+                        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}',
+                        'event: message_stop\ndata: {"type":"message_stop"}',
+                    ]
+                ),
+            ]
+        )
+        with (
+            patch.object(anthropic_module, "authorize_request", AsyncMock(return_value=fake_user)),
+            patch.object(anthropic_module, "get_stream_client", AsyncMock(return_value=stream_client)),
+            patch.object(anthropic_module.usage_buffer, "add", AsyncMock()),
+        ):
+            async with AsyncClient(transport=ASGITransport(app=self.app), base_url="http://test") as http_client:
+                response = await http_client.post(
+                    "/v1/messages",
+                    headers={"authorization": "Bearer sk_test", "anthropic-version": "2023-06-01"},
+                    json={
+                        "model": "claude-opus-4-7",
+                        "max_tokens": 64,
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "Reply with exactly OK"}],
+                    },
+                )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn('"text":"OK"', response.text)
+        self.assertEqual(len([call for call in stream_client.calls if "url" in call]), 2)
 
     def _configure_gpt_fallback_channels(self, *, public_model_id="gpt-5.5"):
         channel_router.set_snapshot(
