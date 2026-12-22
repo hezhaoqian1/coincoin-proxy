@@ -6,7 +6,7 @@ import secrets
 import shutil
 import time
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -36,6 +36,7 @@ from .proxy import (
     _build_upstream_headers,
     _build_vertex_image_generation_payload,
     _encode_multipart_form_data,
+    _forward_openai_image_request,
     _model_resolution_error_response,
     _openai_error_response,
     _parse_image_edit_form,
@@ -45,6 +46,7 @@ from .proxy import (
     _send_stream_request,
     _translate_vertex_image_response,
     _unsupported_google_image_lane_error,
+    _upstream_error_response_content,
     _vertex_image_candidate_count_error,
     _channel_usage_kwargs,
     _record_channel_failure,
@@ -67,6 +69,12 @@ JOB_STATUS_QUEUED = "queued"
 JOB_STATUS_RUNNING = "running"
 JOB_STATUS_COMPLETED = "completed"
 JOB_STATUS_FAILED = "failed"
+# A worker that dies takes its running jobs with it. Running jobs refresh
+# `updated_at`; one that stops doing so goes back to the queue.
+JOB_HEARTBEAT_SECONDS = 15
+JOB_STALE_SECONDS = 90
+JOB_MAX_ATTEMPTS = 2
+JOB_RETRY_WINDOW = timedelta(minutes=30)
 ROUTE_REASON_MAX_LEN = 128
 IMAGE_JOB_CHANNEL_FALLBACK_MAX_ATTEMPTS = 16
 IMAGE_JOB_CHANNEL_FALLBACK_RETRY_ERRORS = frozenset({
@@ -324,65 +332,6 @@ def _parse_upstream_json_response(response, body: bytes | None = None) -> Tuple[
         return None, code, _upstream_json_error_message(response, code=code, body_text=body_text)
 
 
-def _single_image_generation_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    single_payload = dict(payload)
-    single_payload["n"] = 1
-    return single_payload
-
-
-def _merge_image_generation_payloads(payloads: List[Dict[str, Any]]) -> Dict[str, Any]:
-    merged: Dict[str, Any] = dict(payloads[0]) if payloads else {"created": int(time.time()), "data": []}
-    data_items: List[Any] = []
-    for payload in payloads:
-        items = payload.get("data") if isinstance(payload, dict) else None
-        if isinstance(items, list):
-            data_items.extend(items)
-    merged["data"] = data_items
-    return merged
-
-
-async def _post_openai_compatible_image_generation(
-    *,
-    client,
-    upstream_url: str,
-    payload: Dict[str, Any],
-    headers: Dict[str, str],
-) -> Tuple[Any, Any, str, str]:
-    requested_count = _requested_image_count_from_json(payload)
-    if requested_count <= 1:
-        upstream = await client.post(
-            upstream_url,
-            json=payload,
-            headers=headers,
-            timeout=IMAGE_UPSTREAM_TIMEOUT,
-        )
-        upstream_payload_json, failure_code, failure_message = _parse_upstream_json_response(upstream)
-        return upstream, upstream_payload_json, failure_code, failure_message
-
-    merged_payloads: List[Dict[str, Any]] = []
-    last_upstream = None
-    single_payload = _single_image_generation_payload(payload)
-    for _ in range(requested_count):
-        upstream = await client.post(
-            upstream_url,
-            json=single_payload,
-            headers=headers,
-            timeout=IMAGE_UPSTREAM_TIMEOUT,
-        )
-        last_upstream = upstream
-        upstream_payload_json, failure_code, failure_message = _parse_upstream_json_response(upstream)
-        if failure_code or upstream.status_code >= 400:
-            return upstream, upstream_payload_json, failure_code, failure_message
-        if not isinstance(upstream_payload_json, dict):
-            return upstream, upstream_payload_json, "upstream_invalid_json", "Upstream returned invalid JSON."
-        data_items = upstream_payload_json.get("data")
-        if not isinstance(data_items, list) or not data_items:
-            return upstream, upstream_payload_json, "empty_image_result", "Image job completed without output images."
-        merged_payloads.append(upstream_payload_json)
-
-    return last_upstream, _merge_image_generation_payloads(merged_payloads), "", ""
-
-
 def _image_job_channel_metadata(cfg) -> Dict[str, str]:
     return {
         "channel_id": str(getattr(cfg, "channel_id", "") or ""),
@@ -490,7 +439,7 @@ async def _mark_job_completed(
             if hasattr(job, key):
                 setattr(job, key, value)
         job.result_payload_json = json.dumps(result_payload, ensure_ascii=False)
-        job.upstream_request_id = upstream_request_id
+        job.upstream_request_id = upstream_request_id[:128]
         job.duration_ms = duration_ms
         job.completed_at = completed_at
         await record_media_artifacts_best_effort(
@@ -511,6 +460,41 @@ async def _mark_job_completed(
             completed_at=completed_at,
         )
         await session.commit()
+
+
+async def _forward_openai_generation_job(
+    payload: Dict[str, Any],
+    *,
+    public_model,
+    display_model: str,
+    cfg,
+    route_reason: str,
+):
+    client = await get_http_client()
+    base_payload = {
+        key: value
+        for key, value in payload.items()
+        if key not in {"model", "model_provider", "n", "stream", "partial_images"}
+    }
+
+    async def send(channel_cfg):
+        response = await client.post(
+            _build_openai_image_upstream_url(channel_cfg.upstream_url, "images/generations"),
+            json={**base_payload, "model": channel_cfg.model_id, "n": 1},
+            headers=_build_upstream_headers(channel_cfg),
+            timeout=IMAGE_UPSTREAM_TIMEOUT,
+        )
+        return response.status_code, response.headers, await response.aread()
+
+    return await _forward_openai_image_request(
+        endpoint="images/generations",
+        public_model=public_model,
+        display_model=display_model,
+        cfg=cfg,
+        route_reason=route_reason,
+        count=_requested_image_count_from_json(payload),
+        send=send,
+    )
 
 
 async def _process_image_generation_job(job_id: str) -> None:
@@ -576,7 +560,34 @@ async def _process_image_generation_job(job_id: str) -> None:
     cpa_channel = None
     failure_code = ""
     failure_message = ""
-    while True:
+    openai_result = None
+    if not is_google_image_generation:
+        openai_result = await _forward_openai_generation_job(
+            payload,
+            public_model=public_model,
+            display_model=display_model,
+            cfg=used_cfg,
+            route_reason=used_route_reason,
+        )
+        if not openai_result.ok:
+            error = _upstream_error_response_content(
+                openai_result.payload,
+                status_code=openai_result.status_code,
+            )["error"]
+            await _mark_job_failed(
+                job_id,
+                code="upstream_error" if openai_result.error_code.isdigit() else openai_result.error_code,
+                message=str(error.get("message") or "Image generation failed."),
+                duration_ms=openai_result.duration_ms,
+            )
+            return
+        used_cfg = openai_result.cfg
+        used_route_reason = _bounded_route_reason(openai_result.route_reason)
+        result_payload = openai_result.payload
+        data_items = result_payload["data"]
+        duration_ms = openai_result.duration_ms
+
+    while openai_result is None:
         attempt_cfg = used_cfg
         attempt_route_reason = used_route_reason
         attempt_cpa_channel = None
@@ -611,7 +622,7 @@ async def _process_image_generation_job(job_id: str) -> None:
                     headers=gemini_cpa.build_headers(attempt_cpa_channel),
                 )
                 upstream_payload_json, failure_code, failure_message = _parse_upstream_json_response(upstream)
-            elif should_use_direct_vertex:
+            else:
                 upstream_payload = _build_vertex_image_generation_payload(payload)
                 upstream_url = (
                     f"{settings.vertex_gemini_api_base.rstrip('/')}/models/"
@@ -625,18 +636,6 @@ async def _process_image_generation_job(job_id: str) -> None:
                     headers={"x-goog-api-key": settings.vertex_api_key, "content-type": "application/json"},
                 )
                 upstream_payload_json, failure_code, failure_message = _parse_upstream_json_response(upstream)
-            else:
-                upstream_payload = dict(payload)
-                upstream_payload["model"] = attempt_cfg.model_id
-                upstream_payload.pop("model_provider", None)
-                upstream_url = _build_openai_image_upstream_url(attempt_cfg.upstream_url, "images/generations")
-                client = await get_http_client()
-                upstream, upstream_payload_json, failure_code, failure_message = await _post_openai_compatible_image_generation(
-                    client=client,
-                    upstream_url=upstream_url,
-                    payload=upstream_payload,
-                    headers=_build_upstream_headers(attempt_cfg),
-                )
         except gemini_cpa.GeminiCpaChannelUnavailable as exc:
             await _mark_job_failed(job_id, code="gemini_cpa_channel_cooling_down", message=str(exc))
             return
@@ -731,11 +730,14 @@ async def _process_image_generation_job(job_id: str) -> None:
         used_cfg = attempt_cfg
         used_route_reason = attempt_route_reason
         cpa_channel = attempt_cpa_channel
+        _record_channel_success(used_cfg, duration_ms=duration_ms)
         break
 
-    upstream_request_id = extract_upstream_request_id(upstream.headers)
+    if openai_result is not None:
+        upstream_request_id = openai_result.upstream_request_id
+    else:
+        upstream_request_id = extract_upstream_request_id(upstream.headers)
     image_count = len(data_items)
-    _record_channel_success(used_cfg, duration_ms=duration_ms)
     if "retail_price_per_image_cents" in snapshot:
         price_per_image_cents = float(snapshot.get("retail_price_per_image_cents") or 0.0)
     else:
@@ -756,7 +758,7 @@ async def _process_image_generation_job(job_id: str) -> None:
         provider_model=str(used_cfg.model_id or job.provider_model or public_model.provider_model or "").strip(),
         route_reason=used_route_reason,
         duration_ms=duration_ms,
-        status_code=upstream.status_code,
+        status_code=200 if upstream is None else upstream.status_code,
         usage_unit_type="images",
         usage_unit_count=image_count,
         billable_sku=public_model.billable_sku or display_model,
@@ -960,6 +962,7 @@ async def process_pending_image_jobs(limit: int = 1) -> None:
                 .values(
                     status=JOB_STATUS_RUNNING,
                     started_at=datetime.utcnow(),
+                    updated_at=datetime.utcnow(),
                     attempt_count=ImageJob.attempt_count + 1,
                 )
             )
@@ -967,6 +970,7 @@ async def process_pending_image_jobs(limit: int = 1) -> None:
             if claim.rowcount != 1:
                 continue
 
+        heartbeat = asyncio.create_task(_image_job_heartbeat(job_id))
         try:
             async with SessionLocal() as session:
                 job = await session.get(ImageJob, job_id)
@@ -976,10 +980,64 @@ async def process_pending_image_jobs(limit: int = 1) -> None:
             else:
                 await _process_image_edit_job(job_id)
         finally:
+            heartbeat.cancel()
             async with SessionLocal() as session:
                 job = await session.get(ImageJob, job_id)
                 if job and job.status in {JOB_STATUS_COMPLETED, JOB_STATUS_FAILED}:
                     _cleanup_job_storage(job.storage_dir)
+
+
+async def _image_job_heartbeat(job_id: str) -> None:
+    while True:
+        await asyncio.sleep(JOB_HEARTBEAT_SECONDS)
+        try:
+            async with SessionLocal() as session:
+                await session.execute(
+                    update(ImageJob)
+                    .where(ImageJob.id == job_id, ImageJob.status == JOB_STATUS_RUNNING)
+                    .values(updated_at=datetime.utcnow())
+                )
+                await session.commit()
+        except Exception:
+            logger.warning("image job heartbeat failed job=%s", job_id, exc_info=True)
+
+
+async def recover_interrupted_image_jobs() -> None:
+    """Requeue running jobs whose worker is gone; give up on old or repeated ones."""
+    now = datetime.utcnow()
+    stale = (ImageJob.status == JOB_STATUS_RUNNING, ImageJob.updated_at < now - timedelta(seconds=JOB_STALE_SECONDS))
+    can_retry = (ImageJob.attempt_count < JOB_MAX_ATTEMPTS, ImageJob.created_at >= now - JOB_RETRY_WINDOW)
+    async with SessionLocal() as session:
+        requeued = await session.execute(
+            update(ImageJob)
+            .where(*stale, *can_retry)
+            .values(status=JOB_STATUS_QUEUED, updated_at=now)
+        )
+        failed = await session.execute(
+            update(ImageJob)
+            .where(*stale)
+            .values(
+                status=JOB_STATUS_FAILED,
+                error_code="image_job_interrupted",
+                error_message="图片任务被中断，请重新提交。",
+                completed_at=now,
+                updated_at=now,
+            )
+        )
+        await session.commit()
+    if requeued.rowcount or failed.rowcount:
+        logger.warning("recovered interrupted image jobs: requeued=%s failed=%s", requeued.rowcount, failed.rowcount)
+
+
+async def image_job_recovery_loop() -> None:
+    while True:
+        try:
+            await recover_interrupted_image_jobs()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("image job recovery failed")
+        await asyncio.sleep(30)
 
 
 async def image_job_loop(poll_interval: int) -> None:

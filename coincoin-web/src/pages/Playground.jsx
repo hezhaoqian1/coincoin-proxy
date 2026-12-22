@@ -28,6 +28,8 @@ const WORKBENCH_TABS = ['chat', 'image', 'video']
 const IMAGE_SIZES = ['1024x1024', '1536x1024', '1024x1536', 'auto']
 const IMAGE_COUNT_MIN = 1
 const IMAGE_COUNT_MAX = 4
+const IMAGE_JOB_MAX_WAIT_MS = 12 * 60 * 1000
+const IMAGE_JOB_MAX_FAILED_POLLS = 5
 const IMAGE_COUNT_OPTIONS = Array.from(
     { length: IMAGE_COUNT_MAX - IMAGE_COUNT_MIN + 1 },
     (_, index) => IMAGE_COUNT_MIN + index,
@@ -307,13 +309,22 @@ function cancelImageRun() {
 
 async function pollImageRunJob(apiKey, job, signal) {
     let current = job
-    for (let attempt = 0; attempt < 80; attempt += 1) {
+    const startedAt = Date.now()
+    let failedPolls = 0
+    while (Date.now() - startedAt < IMAGE_JOB_MAX_WAIT_MS) {
         if (TERMINAL_STATUSES.has(current.status)) return current
-        emitImageRunState({ statusText: `图片任务 ${current.status || 'queued'} · ${attempt + 1}` })
+        const seconds = Math.round((Date.now() - startedAt) / 1000)
+        emitImageRunState({ statusText: `${current.status === 'running' ? '图片生成中' : '图片排队中'} · ${seconds} 秒` })
         await sleep(2500, signal)
-        current = await getImageJob(apiKey, current.id || current.job_id, { signal })
+        try {
+            current = await getImageJob(apiKey, job.id || job.job_id, { signal })
+            failedPolls = 0
+        } catch (err) {
+            // The job keeps running on the server; one lost poll must not drop it.
+            if (err.name === 'AbortError' || ++failedPolls >= IMAGE_JOB_MAX_FAILED_POLLS) throw err
+        }
     }
-    return current
+    throw new Error('图片生成时间较长，仍在后台处理，稍后可在记录里查看结果')
 }
 
 async function startImageRun({ apiKey, modelId, prompt, mode, body, formData }) {
@@ -350,6 +361,8 @@ async function startImageRun({ apiKey, modelId, prompt, mode, body, formData }) 
             }
         }
 
+        // A slow request is already committed as HTTP 200, so its error is in the body.
+        if (payload?.error) throw new Error(payload.error.message || '图片生成失败')
         const images = extractImages(payload).map((image, index) => ({
             ...image,
             model: modelId,

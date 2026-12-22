@@ -2,8 +2,9 @@ import asyncio
 import json
 import time
 import unittest
+from types import SimpleNamespace
 
-from app.image_keepalive import ImageJSONKeepaliveASGIMiddleware
+from app.image_keepalive import ImageJSONKeepaliveASGIMiddleware, mark_image_stream
 
 
 def _scope(path: str, method: str = "POST") -> dict:
@@ -80,6 +81,51 @@ class ImageJSONKeepaliveMiddlewareTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[0][1]["status"], 502)
         self.assertEqual(_headers(messages[0][1])["x-request-id"], "req-error")
         self.assertEqual(json.loads(messages[1][1]["body"]), {"error": {"code": "upstream_error"}})
+
+    async def test_stream_requests_get_sse_comments_and_error_events(self) -> None:
+        for status, body in ((200, b"event: image_edit.completed\ndata: {}\n\n"), (502, b'{"error":{"code":"x"}}')):
+            with self.subTest(status):
+
+                async def app(scope, receive, send):
+                    mark_image_stream(SimpleNamespace(scope=scope))
+                    await asyncio.sleep(0.035)
+                    await send({"type": "http.response.start", "status": status, "headers": []})
+                    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+                messages = [message for _, message in await self._run(app)]
+                self.assertTrue(_headers(messages[0])["content-type"].startswith("text/event-stream"))
+                self.assertEqual([bool(m["more_body"]) for m in messages[1:]][-2:], [True, False])
+                raw = b"".join(message["body"] for message in messages[1:])
+                self.assertTrue(raw.startswith(b": keepalive\n\n"))
+                expected = body if status == 200 else b"event: error\ndata: " + body + b"\n\n"
+                self.assertEqual(raw.replace(b": keepalive\n\n", b""), expected)
+
+    async def test_nothing_is_sent_while_the_request_is_still_uploading(self) -> None:
+        chunks = [
+            {"type": "http.request", "body": b"a", "more_body": True},
+            {"type": "http.request", "body": b"b", "more_body": False},
+        ]
+
+        async def receive() -> dict:
+            if len(chunks) == 1:
+                await asyncio.sleep(0.05)
+            return chunks.pop(0)
+
+        async def app(scope, receive, send):
+            while (await receive()).get("more_body"):
+                pass
+            mark_image_stream(SimpleNamespace(scope=scope))
+            await asyncio.sleep(0.03)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"data: {}\n\n", "more_body": False})
+
+        messages = []
+
+        async def send(message: dict) -> None:
+            messages.append(message)
+
+        await ImageJSONKeepaliveASGIMiddleware(app, interval_seconds=0.01)(_scope("/v1/images/edits"), receive, send)
+        self.assertTrue(_headers(messages[0])["content-type"].startswith("text/event-stream"))
 
     async def test_slow_success_emits_json_safe_whitespace_heartbeats(self) -> None:
         async def app(scope, receive, send):

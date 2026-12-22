@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import time
 import unittest
@@ -16,6 +17,7 @@ from app.usage_buffer import UsageBuffer
 import app.fallback_alerts as fallback_alerts
 import app.proxy as proxy_module
 import app.openai_compat as openai_module
+import app.openai_images as openai_images_module
 
 
 LEGACY_PUBLIC_TEXT_MODELS = [
@@ -4653,7 +4655,7 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(upstream_client.calls[0]["url"], "https://cliproxy.example/v1/images/generations")
         self.assertEqual(upstream_client.calls[0]["json"]["prompt"], "Draw it")
 
-    async def test_responses_optional_image_generation_tool_stays_on_text_route(self) -> None:
+    async def test_responses_optional_image_generation_tool_is_offered_as_a_function(self) -> None:
         upstream_client = _RecordingClient(
             [
                 _FakeUpstreamResponse(
@@ -4692,7 +4694,8 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(upstream_client.calls[0]["url"], "https://legacy.example/v1/responses")
-        self.assertNotIn("tools", upstream_client.calls[0]["json"])
+        sent_tools = upstream_client.calls[0]["json"]["tools"]
+        self.assertEqual([(tool["type"], tool["name"]) for tool in sent_tools], [("function", "generate_image")])
         self.assertEqual(response.json()["output"][0]["content"][0]["text"], "今天是星期几")
         add_usage.assert_awaited_once()
         self.assertEqual(add_usage.await_args.kwargs["usage_unit_type"], "tokens")
@@ -5535,6 +5538,75 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
             upstream_client.calls[0]["headers"]["authorization"],
             "Bearer cliproxy-key",
         )
+
+    async def _post_image_edit(self, replies, **request):
+        """Send one edit; `replies` are upstream answers, channel by channel."""
+        fallback = SimpleNamespace(
+            upstream_url="https://second.example/v1",
+            api_key="second-key",
+            auth_style="bearer",
+            model_id="gpt-image-2",
+            channel_id="ch_second",
+        )
+        upstream_client = _RecordingStreamClient(replies)
+        next_channels = [(fallback, "channel_fallback:test"), (None, "")]
+        openai_images_module.image_channel_cooldowns.reset()
+        self.addCleanup(openai_images_module.image_channel_cooldowns.reset)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            with patch.object(proxy_module, "authorize_request", AsyncMock(return_value=self.fake_user)), patch.object(
+                proxy_module, "get_image_stream_client", AsyncMock(return_value=upstream_client)
+            ), patch.object(
+                proxy_module, "_next_channel_fallback_config", lambda *_args, **_kwargs: next_channels.pop(0)[0]
+            ), patch.object(proxy_module.usage_buffer, "add", AsyncMock()) as add_usage:
+                response = await client.post(
+                    "/v1/images/edits", headers={"Authorization": "Bearer sk_cc_test"}, **request
+                )
+        return response, upstream_client, add_usage
+
+    async def test_image_edit_moves_on_when_a_channel_has_no_balance(self) -> None:
+        response, upstream, add_usage = await self._post_image_edit(
+            [
+                _FakeUpstreamResponse({"code": "INSUFFICIENT_BALANCE", "message": "Insufficient balance"}, 403),
+                _FakeUpstreamResponse({"created": 1, "data": [{"b64_json": "aW1n"}]}),
+            ],
+            data={"prompt": "Make this glossy", "size": "1024x1024"},
+            files={"image": ("input.png", b"fake_image_data", "image/png")},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["data"], [{"b64_json": "aW1n"}])
+        self.assertEqual(upstream.calls[1]["url"], "https://second.example/v1/images/edits")
+        add_usage.assert_awaited_once()
+        self.assertEqual(add_usage.await_args.kwargs["image_count"], 1)
+        self.assertEqual(add_usage.await_args.kwargs["channel_id"], "ch_second")
+
+    async def test_failed_image_edit_is_not_charged(self) -> None:
+        response, _, add_usage = await self._post_image_edit(
+            [_FakeUpstreamResponse({"error": {"message": "busy"}}, 502)] * 2,
+            data={"prompt": "Make this glossy"},
+            files={"image": ("input.png", b"fake_image_data", "image/png")},
+        )
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertEqual(add_usage.await_args.kwargs["image_count"], 0)
+        self.assertEqual(add_usage.await_args.kwargs["cost_cents_override"], 0)
+
+    async def test_image_edit_accepts_json_and_streams_the_result(self) -> None:
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\0" * 16).decode()
+        response, upstream, _ = await self._post_image_edit(
+            [_FakeUpstreamResponse({"created": 1, "data": [{"b64_json": "aW1n"}]})],
+            json={
+                "prompt": "Make this glossy",
+                "images": [{"image_url": f"data:image/png;base64,{png}"}],
+                "stream": True,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.headers["content-type"].startswith("text/event-stream"))
+        self.assertIn("event: image_edit.completed", response.text)
+        self.assertIn('"b64_json": "aW1n"', response.text)
+        body = upstream.calls[0]["content"]
+        self.assertIn(b'filename="input.png"', body)
+        self.assertNotIn(b'name="stream"', body)
 
     async def test_explicit_image_generation_can_use_gemini_vertex_direct_lane(self) -> None:
         self._set_model_delivery_lane("gemini-image", "vertex_direct")

@@ -26,9 +26,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from .config import settings
+from .image_keepalive import mark_image_stream
+from .openai_images import (
+    ImageForwardResult,
+    fetch_image_base64,
+    forward_openai_images,
+    image_mime_type,
+    image_stream_events,
+)
+from .responses_image_tool import ResponsesImageToolBridge, rewrite_image_history
+from .responses_stream_only import post_responses_json
 from .upstream_errors import is_insufficient_balance_error
 from .channel_router import channel_router, should_record_failure as should_record_channel_failure
-from .db import get_db
+from .db import SessionLocal, get_db
 from .distributed_state import (
     key_cache_invalidation_shared,
     invalidation_bus,
@@ -2338,42 +2348,6 @@ def _requested_image_count_from_json(payload: Dict[str, object]) -> int:
         return 1
 
 
-def _single_image_generation_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    single_payload = dict(payload)
-    single_payload["n"] = 1
-    return single_payload
-
-
-def _single_image_edit_form_fields(form_fields: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
-    next_fields: List[Tuple[str, str]] = []
-    replaced = False
-    for key, value in form_fields:
-        if key == "n":
-            next_fields.append((key, "1"))
-            replaced = True
-        else:
-            next_fields.append((key, value))
-    if not replaced:
-        next_fields.append(("n", "1"))
-    return next_fields
-
-
-def _merge_image_payloads(payloads: List[Dict[str, Any]]) -> Dict[str, Any]:
-    merged: Dict[str, Any] = dict(payloads[0]) if payloads else {"created": int(time.time()), "data": []}
-    data_items: List[Any] = []
-    for payload in payloads:
-        items = payload.get("data") if isinstance(payload, dict) else None
-        if isinstance(items, list):
-            data_items.extend(items)
-    merged["data"] = data_items
-    return merged
-
-
-def _merge_upstream_request_ids(headers_list: List[Dict[str, str]]) -> str:
-    request_ids = [extract_upstream_request_id(headers) for headers in headers_list]
-    return ", ".join(item for item in request_ids if item)
-
-
 def _vertex_image_candidate_count_error() -> JSONResponse:
     return _openai_error_response(
         "Gemini image requests currently support only n=1.",
@@ -2469,9 +2443,46 @@ def _encode_multipart_form_data(
     return bytes(body), f"multipart/form-data; boundary={boundary}"
 
 
+async def _parse_image_edit_json(
+    payload: Any,
+) -> Tuple[str, List[Tuple[str, str]], List[Tuple[str, Tuple[str, bytes, str]]]]:
+    """Turn a JSON image edit (`images[].image_url`, `mask.image_url`) into form fields."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a json object")
+
+    async def load(field_name: str, reference: Any) -> Tuple[str, Tuple[str, bytes, str]]:
+        url = reference.get("image_url") if isinstance(reference, dict) else reference
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError(f"{field_name} needs an image_url")
+        content = base64.b64decode(await fetch_image_base64(url.strip()))
+        mime_type = image_mime_type(content)
+        return field_name, (f"input.{mime_type.rsplit('/', 1)[-1]}", content, mime_type)
+
+    images = payload.get("images") or payload.get("image") or []
+    if not isinstance(images, list):
+        images = [images]
+    field_name = "image[]" if len(images) > 1 else "image"
+    loads = [load(field_name, item) for item in images]
+    if payload.get("mask"):
+        loads.append(load("mask", payload["mask"]))
+    file_fields = list(await asyncio.gather(*loads))
+
+    scalar_fields: List[Tuple[str, str]] = []
+    for key, value in payload.items():
+        if key in {"model", "model_provider", "images", "image", "mask"} or value is None:
+            continue
+        if isinstance(value, bool):
+            value = "true" if value else "false"
+        scalar_fields.append((key, str(value)))
+    return str(payload.get("model") or "").strip(), scalar_fields, file_fields
+
+
 async def _parse_image_edit_form(
     request: Request,
 ) -> Tuple[str, List[Tuple[str, str]], List[Tuple[str, Tuple[str, bytes, str]]]]:
+    if "application/json" in str(request.headers.get("content-type") or "").lower():
+        return await _parse_image_edit_json(await request.json())
+
     form = await request.form()
 
     requested_model = ""
@@ -3103,11 +3114,96 @@ async def proxy_responses(request: Request, db: AsyncSession = Depends(get_db)):
     image_generation_tool = _responses_image_generation_tool(payload.get("tools"))
     if _responses_should_bridge_image_generation(payload, image_generation_tool):
         return await _proxy_responses_image_generation_tool(payload, image_generation_tool, user, db)
+    image_bridge = None
     if image_generation_tool is not None:
+        image_bridge = ResponsesImageToolBridge(
+            payload.get("tools"),
+            lambda arguments, references: _run_responses_image_tool(image_generation_tool, arguments, references, user),
+        )
         payload["tools"] = _drop_responses_image_generation_tools(payload.get("tools"))
         if payload["tools"] is None:
             payload.pop("tools", None)
+    response = await _proxy_responses_payload(
+        payload,
+        user,
+        db,
+        channel_affinity_key=channel_affinity_key,
+        image_bridge=image_bridge,
+    )
+    if image_bridge is not None and image_bridge.installed:
+        return await image_bridge.wrap(response)
+    return response
 
+
+def _supports_responses_image_tool(public_model) -> bool:
+    return (
+        settings.responses_image_tool_enabled
+        and str(public_model.provider_name or "").strip().lower() == "openai"
+        and public_model.delivery_lane != CLAUDE_COMPAT_PROVIDER_KIRO_GO
+    )
+
+
+async def _run_responses_image_tool(
+    image_tool: Dict[str, Any],
+    arguments: Dict[str, Any],
+    references: List[str],
+    user,
+) -> Response:
+    """Make the picture for one image tool call; billed like the Images API."""
+    options = {
+        key: image_tool[key]
+        for key in ("quality", "background", "moderation", "output_compression", "output_format")
+        if image_tool.get(key) not in (None, "")
+    }
+    for size in (image_tool.get("size"), arguments.get("size")):
+        if size and size != "auto":
+            options["size"] = str(size)
+            break
+    model = str(image_tool.get("model") or "").strip()
+    if model and model_registry.get_public_model(model) is None:
+        # OpenAI names this gateway does not sell (e.g. gpt-image-1).
+        model = ""
+    prompt = str(arguments.get("prompt") or "").strip() or " "
+
+    # The request's session is closed once a streamed response has started.
+    async with SessionLocal() as session:
+        if references:
+            fields = [("prompt", prompt), ("n", "1"), *((key, str(value)) for key, value in options.items())]
+            files = []
+            for url in references:
+                content = base64.b64decode(await fetch_image_base64(url))
+                mime_type = image_mime_type(content)
+                name = f"reference.{mime_type.rsplit('/', 1)[-1]}"
+                files.append(("image[]" if len(references) > 1 else "image", (name, content, mime_type)))
+            return await _proxy_images_edits_form(
+                model,
+                fields,
+                files,
+                user,
+                session,
+                usage_endpoint="responses:image_generation",
+            )
+        payload = {"prompt": prompt, "n": 1, **options}
+        if model:
+            payload["model"] = model
+        return await _proxy_images_generations_payload(
+            payload,
+            user,
+            session,
+            usage_endpoint="responses:image_generation",
+        )
+
+
+async def _proxy_responses_payload(
+    payload: Dict[str, Any],
+    user,
+    db: AsyncSession,
+    *,
+    channel_affinity_key: str,
+    image_bridge: ResponsesImageToolBridge | None = None,
+) -> Response:
+    requested_model = str(payload.get("model") or "").strip()
+    api_key_id = getattr(user, _KEY_ID_ATTR, "")
     messages_for_route, tools_for_route = extract_messages_for_routing_from_responses_payload(payload)
     try:
         station_model = await resolve_station_model_for_user(
@@ -3141,6 +3237,8 @@ async def proxy_responses(request: Request, db: AsyncSession = Depends(get_db)):
     used_route_reason = resolved_model.route_reason
     price_input_per_million = station_model.retail_input_per_million if station_model else public_model.price_input_per_million
     price_output_per_million = station_model.retail_output_per_million if station_model else public_model.price_output_per_million
+    if image_bridge is not None and _supports_responses_image_tool(public_model):
+        image_bridge.install(payload)
 
     if public_model.delivery_lane == CLAUDE_COMPAT_PROVIDER_KIRO_GO:
         chat_payload: Dict[str, Any] = {
@@ -3527,6 +3625,8 @@ async def proxy_responses(request: Request, db: AsyncSession = Depends(get_db)):
             logger.warning("polyfill: %s not in cache, dropping previous_response_id and sending current input only", _prev_resp_id)
 
     _input = payload.get("input")
+    if image_bridge is not None:
+        image_bridge.observe_input(_input)
     if isinstance(_input, list):
         cleaned = []
         for item in _input:
@@ -3541,7 +3641,7 @@ async def proxy_responses(request: Request, db: AsyncSession = Depends(get_db)):
                         continue
                 item.pop("id", None)
             cleaned.append(item)
-        payload["input"] = cleaned
+        payload["input"] = rewrite_image_history(cleaned)
 
     _expanded_input = _normalize_responses_input_items(payload.get("input"))
 
@@ -4136,7 +4236,10 @@ async def proxy_responses(request: Request, db: AsyncSession = Depends(get_db)):
                     req_url, send_payload.get("model"), send_payload.get("store"),
                     "previous_response_id" in send_payload)
         t0 = time.monotonic()
-        r = await client.post(req_url, json=send_payload, headers=req_headers)
+        if cpa_channel is not None:
+            r = await client.post(req_url, json=send_payload, headers=req_headers)
+        else:
+            r = await post_responses_json(client, req_url, send_payload, req_headers, channel_id=cfg.channel_id)
         dur = int((time.monotonic() - t0) * 1000)
         return r, dur
 
@@ -4423,6 +4526,133 @@ async def proxy_responses(request: Request, db: AsyncSession = Depends(get_db)):
     return Response(content=str(data), status_code=upstream.status_code, headers=response_headers, media_type=content_type)
 
 
+async def _forward_openai_image_request(
+    *,
+    endpoint: str,
+    public_model,
+    display_model: str,
+    cfg,
+    route_reason: str,
+    count: int,
+    send,
+    keep_urls: bool = False,
+) -> ImageForwardResult:
+    """Run one OpenAI image request with this gateway's channel routing."""
+
+    def next_channel(current, reason: str):
+        return _next_channel_fallback_config(public_model, current, endpoint, reason=reason)
+
+    def on_failure(current, status_code: int, error_code: str, body: Any) -> None:
+        report_upstream_balance_error(
+            current,
+            endpoint=endpoint,
+            model=display_model,
+            status_code=status_code,
+            body=body,
+        )
+        if error_code.isdigit():
+            _record_channel_failure(current, status_code=status_code)
+        else:
+            _record_channel_failure(current, error_code=error_code)
+
+    return await forward_openai_images(
+        cfg=cfg,
+        route_reason=route_reason,
+        count=count,
+        send=send,
+        next_channel=next_channel,
+        on_success=lambda current, duration_ms: _record_channel_success(current, duration_ms=duration_ms),
+        on_failure=on_failure,
+        keep_urls=keep_urls,
+        max_concurrency=settings.image_fanout_concurrency,
+    )
+
+
+async def _openai_image_response(
+    result: ImageForwardResult,
+    *,
+    user,
+    db: AsyncSession,
+    usage_endpoint: str,
+    public_model,
+    station_model,
+    display_model: str,
+    provider_model: str,
+    price_per_image_cents: float,
+    user_cache_read_multiplier_override,
+    stream: bool = False,
+    edit: bool = False,
+) -> Response:
+    """Record usage for an OpenAI image request and build the client response.
+
+    Only delivered images are charged; a failed request leaves a zero-cost row.
+    """
+    usage: Dict[str, Any] = {}
+    if not result.ok:
+        usage["cost_cents_override"] = 0
+    await usage_buffer.add(
+        user.id,
+        api_key_id=getattr(user, _KEY_ID_ATTR, ""),
+        requests=1,
+        endpoint=usage_endpoint,
+        model=display_model,
+        customer_model_alias=display_model,
+        provider_model=provider_model,
+        route_reason=result.route_reason,
+        duration_ms=result.duration_ms,
+        status_code=result.status_code,
+        usage_unit_type="images",
+        usage_unit_count=result.image_count,
+        billable_sku=public_model.billable_sku or display_model,
+        upstream_request_id=result.upstream_request_id,
+        image_count=result.image_count,
+        price_per_image_cents=price_per_image_cents,
+        **usage,
+        **_channel_usage_kwargs(result.cfg),
+        **usage_pricing_kwargs(
+            public_model,
+            station_model,
+            user_cache_read_multiplier_override=user_cache_read_multiplier_override,
+        ),
+    )
+    headers = filter_headers(result.headers)
+    if not result.ok:
+        logger.error(
+            "%s failed on every channel: status=%s code=%s message=%s",
+            usage_endpoint,
+            result.status_code,
+            result.error_code,
+            result.error_message[:500],
+        )
+        return _upstream_error_json_response(result.payload, status_code=result.status_code, headers=headers)
+
+    await record_media_artifacts_best_effort(
+        db,
+        user_id=user.id,
+        api_key_id=getattr(user, _KEY_ID_ATTR, "") or None,
+        media_type="image",
+        endpoint=usage_endpoint,
+        model=display_model,
+        provider_model=provider_model,
+        payload=result.payload,
+        status="completed",
+        source_type="request",
+        source_id=result.upstream_request_id,
+        upstream_request_id=result.upstream_request_id,
+        route_reason=result.route_reason,
+        cost_cents=round(float(price_per_image_cents or 0.0) * result.image_count),
+        completed_at=datetime.utcnow(),
+        commit=True,
+    )
+    if stream:
+        return StreamingResponse(
+            iter(image_stream_events(result.payload, edit=edit)),
+            media_type="text/event-stream",
+            headers=headers,
+        )
+    return JSONResponse(content=result.payload, headers=headers)
+
+
 @router.post("/images/generations")
 async def proxy_images_generations(request: Request, db: AsyncSession = Depends(get_db)):
     user = await authorize_workbench_request(request, db)
@@ -4435,7 +4665,7 @@ async def proxy_images_generations(request: Request, db: AsyncSession = Depends(
     if not isinstance(payload, dict):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="payload must be a json object")
 
-    return await _proxy_images_generations_payload(payload, user, db)
+    return await _proxy_images_generations_payload(payload, user, db, request=request)
 
 
 async def _proxy_images_generations_payload(
@@ -4444,6 +4674,7 @@ async def _proxy_images_generations_payload(
     db: AsyncSession,
     *,
     usage_endpoint: str = "images/generations",
+    request: Request | None = None,
 ):
     requested_model = str(payload.get("model") or "").strip()
     try:
@@ -4472,7 +4703,6 @@ async def _proxy_images_generations_payload(
     should_use_direct_vertex = is_google_image_generation and delivery_lane == "vertex_direct"
     client = None
     cpa_channel = None
-    current_failure_recorded = False
 
     if (
         is_google_image_generation
@@ -4559,115 +4789,47 @@ async def _proxy_images_generations_payload(
         duration_ms = int((time.monotonic() - t0) * 1000)
     else:
         client = await get_http_client()
-        while True:
-            current_failure_recorded = False
-            upstream_payload = dict(payload)
-            upstream_payload["model"] = used_cfg.model_id
-            upstream_payload.pop("model_provider", None)
-            upstream_url = _build_openai_image_upstream_url(used_cfg.upstream_url, "images/generations")
-            headers = _build_upstream_headers(used_cfg)
-            t0 = time.monotonic()
-            try:
-                requested_count = _requested_image_count_from_json(upstream_payload)
-                if requested_count <= 1:
-                    upstream = await client.post(
-                        upstream_url,
-                        json=upstream_payload,
-                        headers=headers,
-                        timeout=IMAGE_UPSTREAM_TIMEOUT,
-                    )
-                else:
-                    merged_payloads: List[Dict[str, Any]] = []
-                    merged_headers: List[Dict[str, str]] = []
-                    single_payload = _single_image_generation_payload(upstream_payload)
-                    for _ in range(requested_count):
-                        upstream = await client.post(
-                            upstream_url,
-                            json=single_payload,
-                            headers=headers,
-                            timeout=IMAGE_UPSTREAM_TIMEOUT,
-                        )
-                        if upstream.status_code >= 400:
-                            break
-                        try:
-                            single_json = upstream.json()
-                        except Exception:
-                            break
-                        if not isinstance(single_json, dict):
-                            break
-                        merged_payloads.append(single_json)
-                        merged_headers.append(dict(upstream.headers))
-                    if len(merged_payloads) == requested_count:
-                        data = _merge_image_payloads(merged_payloads)
-                        merged_response_headers = dict(upstream.headers)
-                        merged_request_id = _merge_upstream_request_ids(merged_headers)
-                        if merged_request_id:
-                            merged_response_headers["x-request-id"] = merged_request_id
-                        upstream = httpx.Response(
-                            200,
-                            json=data,
-                            headers=merged_response_headers,
-                            request=httpx.Request("POST", upstream_url),
-                        )
-            except httpx.TransportError as exc:
-                _record_channel_failure(used_cfg, error_code="upstream_unreachable")
-                current_failure_recorded = True
-                fallback_cfg = _next_channel_fallback_config(
-                    public_model,
-                    used_cfg,
-                    "images/generations",
-                    reason="upstream_unreachable",
-                )
-                if fallback_cfg is not None:
-                    used_cfg = fallback_cfg
-                    used_route_reason = _channel_fallback_route_reason("upstream_unreachable")
-                    continue
-                duration_ms = int((time.monotonic() - t0) * 1000)
-                await usage_buffer.add(
-                    user.id,
-                    api_key_id=getattr(user, _KEY_ID_ATTR, ""),
-                    requests=1,
-                    endpoint=usage_endpoint,
-                    model=display_model,
-                    customer_model_alias=display_model,
-                    provider_model=used_cfg.model_id or _effective_provider_model,
-                    route_reason=used_route_reason,
-                    duration_ms=duration_ms,
-                    status_code=502,
-                    usage_unit_type="images",
-                    usage_unit_count=0,
-                    billable_sku=public_model.billable_sku or display_model,
-                    image_count=0,
-                    price_per_image_cents=price_per_image_cents,
-                    cost_cents_override=0,
-                    **_channel_usage_kwargs(used_cfg),
-                    **usage_pricing_kwargs(
-                        public_model,
-                        station_model,
-                        user_cache_read_multiplier_override=user_cache_read_multiplier_override,
-                    ),
-                )
-                return _openai_error_response(
-                    f"OpenAI image generation request failed: {exc}",
-                    code="upstream_unreachable",
-                    status_code=502,
-                    error_type="server_error",
-                )
-            duration_ms = int((time.monotonic() - t0) * 1000)
-            if upstream.status_code >= 400 and _should_try_channel_fallback(used_cfg, status_code=upstream.status_code):
-                _record_channel_failure(used_cfg, status_code=upstream.status_code)
-                current_failure_recorded = True
-                fallback_cfg = _next_channel_fallback_config(
-                    public_model,
-                    used_cfg,
-                    "images/generations",
-                    reason=str(upstream.status_code),
-                )
-                if fallback_cfg is not None:
-                    used_cfg = fallback_cfg
-                    used_route_reason = _channel_fallback_route_reason(str(upstream.status_code))
-                    continue
-            break
+        wants_stream = bool(payload.get("stream"))
+        if wants_stream and request is not None:
+            mark_image_stream(request)
+        base_payload = {
+            key: value
+            for key, value in payload.items()
+            if key not in {"model", "model_provider", "n", "stream", "partial_images"}
+        }
+
+        async def send_generation(cfg):
+            response = await client.post(
+                _build_openai_image_upstream_url(cfg.upstream_url, "images/generations"),
+                json={**base_payload, "model": cfg.model_id, "n": 1},
+                headers=_build_upstream_headers(cfg),
+                timeout=IMAGE_UPSTREAM_TIMEOUT,
+            )
+            return response.status_code, response.headers, await response.aread()
+
+        result = await _forward_openai_image_request(
+            endpoint="images/generations",
+            public_model=public_model,
+            display_model=display_model,
+            cfg=used_cfg,
+            route_reason=used_route_reason,
+            count=_requested_image_count_from_json(payload),
+            send=send_generation,
+            keep_urls=str(payload.get("response_format") or "").strip().lower() == "url",
+        )
+        return await _openai_image_response(
+            result,
+            user=user,
+            db=db,
+            usage_endpoint=usage_endpoint,
+            public_model=public_model,
+            station_model=station_model,
+            display_model=display_model,
+            provider_model=result.cfg.model_id or _effective_provider_model,
+            price_per_image_cents=price_per_image_cents,
+            user_cache_read_multiplier_override=user_cache_read_multiplier_override,
+            stream=wants_stream,
+        )
 
     response_headers = filter_headers(dict(upstream.headers))
     response_headers.pop("content-length", None)
@@ -4810,8 +4972,7 @@ async def _proxy_images_generations_payload(
             commit=True,
         )
     elif isinstance(data, (dict, str)):
-        if not current_failure_recorded:
-            _record_channel_failure(used_cfg, status_code=upstream.status_code)
+        _record_channel_failure(used_cfg, status_code=upstream.status_code)
         logger.error("image upstream error %s: %s", upstream.status_code, str(data)[:500])
         await usage_buffer.add(
             user.id,
@@ -4864,8 +5025,21 @@ async def proxy_images_edits(request: Request, db: AsyncSession = Depends(get_db
     try:
         requested_model, form_fields, file_fields = await _parse_image_edit_form(request)
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid multipart payload") from exc
+        logger.warning("invalid image edit payload: %s", exc)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid image edit payload") from exc
+    return await _proxy_images_edits_form(requested_model, form_fields, file_fields, user, db, request=request)
 
+
+async def _proxy_images_edits_form(
+    requested_model: str,
+    form_fields: List[Tuple[str, str]],
+    file_fields: List[Tuple[str, Tuple[str, bytes, str]]],
+    user,
+    db: AsyncSession,
+    *,
+    usage_endpoint: str = "images/edits",
+    request: Request | None = None,
+):
     try:
         station_model = await resolve_station_model_for_user(db, user, requested_model, "images/edits")
         resolved_model = station_model.resolved_model if station_model else model_registry.resolve_public_model(requested_model, "images/edits")
@@ -5155,140 +5329,55 @@ async def proxy_images_edits(request: Request, db: AsyncSession = Depends(get_db
             )
     else:
         stream_client = await get_image_stream_client()
-        upstream_url = _build_openai_image_upstream_url(used_cfg.upstream_url, "images/edits")
-        headers = _build_upstream_headers(used_cfg)
+        fields = dict(form_fields)
+        wants_stream = str(fields.get("stream") or "").strip().lower() in {"1", "true"}
+        base_form_fields = [
+            (key, value) for key, value in form_fields if key not in {"model", "n", "stream", "partial_images"}
+        ]
+        if wants_stream and request is not None:
+            mark_image_stream(request)
 
-        upstream_form_fields = [(key, value) for key, value in form_fields if key != "model"]
-        upstream_form_fields.append(("model", used_cfg.model_id))
-
-        t0 = time.monotonic()
-        try:
-            requested_count = _requested_image_count_from_pairs(upstream_form_fields)
-            if requested_count <= 1:
-                multipart_body, multipart_content_type = _encode_multipart_form_data(upstream_form_fields, file_fields)
-                request_headers = dict(headers)
-                request_headers["content-type"] = multipart_content_type
-                upstream = await _send_stream_request(
-                    stream_client,
-                    "POST",
-                    upstream_url,
-                    content=multipart_body,
-                    headers=request_headers,
-                )
-            else:
-                merged_payloads: List[Dict[str, Any]] = []
-                merged_headers: List[Dict[str, str]] = []
-                single_form_fields = _single_image_edit_form_fields(upstream_form_fields)
-                for _ in range(requested_count):
-                    multipart_body, multipart_content_type = _encode_multipart_form_data(single_form_fields, file_fields)
-                    request_headers = dict(headers)
-                    request_headers["content-type"] = multipart_content_type
-                    upstream = await _send_stream_request(
-                        stream_client,
-                        "POST",
-                        upstream_url,
-                        content=multipart_body,
-                        headers=request_headers,
-                    )
-                    response_headers_for_merge = dict(upstream.headers)
-                    content_type_for_merge = upstream.headers.get("content-type", "application/json")
-                    try:
-                        upstream_body = await upstream.aread()
-                    finally:
-                        await upstream.aclose()
-                    if upstream.status_code >= 400 or "application/json" not in content_type_for_merge:
-                        upstream = httpx.Response(
-                            upstream.status_code,
-                            content=upstream_body,
-                            headers=response_headers_for_merge,
-                            request=httpx.Request("POST", upstream_url),
-                        )
-                        break
-                    try:
-                        single_json = json.loads(upstream_body.decode("utf-8"))
-                    except Exception:
-                        upstream = httpx.Response(
-                            502,
-                            json={"error": {"message": "Upstream returned invalid JSON", "type": "server_error", "code": "upstream_invalid_json"}},
-                            headers=response_headers_for_merge,
-                            request=httpx.Request("POST", upstream_url),
-                        )
-                        break
-                    if not isinstance(single_json, dict):
-                        upstream = httpx.Response(
-                            502,
-                            json={"error": {"message": "Upstream returned invalid JSON", "type": "server_error", "code": "upstream_invalid_json"}},
-                            headers=response_headers_for_merge,
-                            request=httpx.Request("POST", upstream_url),
-                        )
-                        break
-                    merged_payloads.append(single_json)
-                    merged_headers.append(response_headers_for_merge)
-                if len(merged_payloads) == requested_count:
-                    data = _merge_image_payloads(merged_payloads)
-                    merged_response_headers = dict(upstream.headers)
-                    merged_request_id = _merge_upstream_request_ids(merged_headers)
-                    if merged_request_id:
-                        merged_response_headers["x-request-id"] = merged_request_id
-                    upstream = httpx.Response(
-                        200,
-                        json=data,
-                        headers=merged_response_headers,
-                        request=httpx.Request("POST", upstream_url),
-                    )
-        except (httpx.TimeoutException, httpx.RequestError) as exc:
-            logger.error("OpenAI image edit transport error: %s", exc)
-            _record_channel_failure(used_cfg, error_code="upstream_unreachable")
-            return _openai_error_response(
-                f"OpenAI image edit request failed: {exc}",
-                code="upstream_unreachable",
-                status_code=502,
-                error_type="server_error",
+        async def send_edit(cfg):
+            body, body_content_type = _encode_multipart_form_data(
+                [*base_form_fields, ("n", "1"), ("model", cfg.model_id)],
+                file_fields,
             )
-        duration_ms = int((time.monotonic() - t0) * 1000)
-
-        response_headers = filter_headers(dict(upstream.headers))
-        response_headers.pop("content-length", None)
-        content_type = upstream.headers.get("content-type", "application/json")
-        upstream_request_id = extract_upstream_request_id(upstream.headers)
-        data = None
-        data_ready = False
-
-        if "application/json" in content_type and upstream.status_code < 400:
+            response = await _send_stream_request(
+                stream_client,
+                "POST",
+                _build_openai_image_upstream_url(cfg.upstream_url, "images/edits"),
+                content=body,
+                headers={**_build_upstream_headers(cfg), "content-type": body_content_type},
+            )
             try:
-                upstream_body = await upstream.aread()
+                return response.status_code, response.headers, await response.aread()
             finally:
-                await upstream.aclose()
-            try:
-                data = json.loads(upstream_body.decode("utf-8"))
-            except Exception:
-                return JSONResponse(
-                    content={"error": {"message": "Upstream returned invalid JSON", "type": "server_error", "code": "upstream_invalid_json"}},
-                    status_code=502,
-                    headers=response_headers,
-                )
-            data_ready = True
+                await response.aclose()
 
-        try:
-            if not data_ready:
-                upstream_body = await upstream.aread()
-            else:
-                upstream_body = b""
-        finally:
-            if not data_ready:
-                await upstream.aclose()
-        if not data_ready and "application/json" in content_type:
-            try:
-                data = json.loads(upstream_body.decode("utf-8"))
-            except Exception:
-                return JSONResponse(
-                    content={"error": {"message": "Upstream returned invalid JSON", "type": "server_error", "code": "upstream_invalid_json"}},
-                    status_code=502,
-                    headers=response_headers,
-                )
-        else:
-            if not data_ready:
-                data = upstream_body.decode("utf-8", errors="replace")
+        result = await _forward_openai_image_request(
+            endpoint="images/edits",
+            public_model=public_model,
+            display_model=display_model,
+            cfg=used_cfg,
+            route_reason=used_route_reason,
+            count=_requested_image_count_from_pairs(form_fields),
+            send=send_edit,
+            keep_urls=str(fields.get("response_format") or "").strip().lower() == "url",
+        )
+        return await _openai_image_response(
+            result,
+            user=user,
+            db=db,
+            usage_endpoint=usage_endpoint,
+            public_model=public_model,
+            station_model=station_model,
+            display_model=display_model,
+            provider_model=result.cfg.model_id or _effective_provider_model,
+            price_per_image_cents=price_per_image_cents,
+            user_cache_read_multiplier_override=user_cache_read_multiplier_override,
+            stream=wants_stream,
+            edit=True,
+        )
 
     image_count = 0
     if upstream.status_code < 400 and isinstance(data, dict):
