@@ -2,45 +2,66 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from fastapi import HTTPException
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import settings
 from .db import SessionLocal
 from .distributed_state import LeaderLock
+from .epay import epay_configured
 from .models import PaymentOrder
-from .payment import _confirm_with_query_fallback
+from .payment import confirm_order_with_gateway
 
 logger = logging.getLogger("coincoin.reconcile")
 
 
-async def reconcile_once(max_orders: int = 20, lookback_hours: int = 72) -> int:
+# Alipay/WeChat QR codes stop working after 2 hours, so an order still unpaid after
+# this long is abandoned. A late payment can still be credited from any state.
+EXPIRE_AFTER = timedelta(hours=3)
+
+
+async def reconcile_once(max_orders: int = 50, lookback_hours: int = 72) -> int:
     """
     Best-effort background reconciliation:
-    - Find recent pending orders
-    - Verify with payment service and credit if already paid
+    - Find recent pending orders created under the current gateway account
+    - Credit the ones the gateway reports as paid, close the abandoned ones
     Returns number of orders confirmed (including "already confirmed" treated as success).
     """
-    cutoff = datetime.utcnow() - timedelta(hours=lookback_hours)
+    if not epay_configured():
+        return 0
+    now = datetime.utcnow()
     confirmed = 0
 
     async with SessionLocal() as db:  # type: AsyncSession
         rows = await db.execute(
-            select(PaymentOrder.order_no)
+            select(PaymentOrder.order_no, PaymentOrder.created_at)
             .where(PaymentOrder.status == "pending")
-            .where(PaymentOrder.created_at >= cutoff)
+            .where(PaymentOrder.gateway_pid == str(settings.epay_pid))
+            .where(PaymentOrder.created_at >= now - timedelta(hours=lookback_hours))
             .order_by(PaymentOrder.created_at.asc())
             .limit(max_orders)
         )
-        order_nos = list(rows.scalars().all())
+        orders = list(rows.all())
 
-        for order_no in order_nos:
+    for order_no, created_at in orders:
+        # One session per order: a failed confirmation must release its row locks.
+        async with SessionLocal() as db:
             try:
-                result = await _confirm_with_query_fallback(order_no, db)
-                confirmed += 1 if result else 0
-            except Exception as e:
-                logger.warning("reconcile: failed for order %s: %s", order_no, e)
-                # Continue to next order.
+                await confirm_order_with_gateway(order_no, db)
+                confirmed += 1
+            except HTTPException as exc:
+                if exc.status_code != 402:
+                    logger.warning("reconcile: failed for order %s: %s", order_no, exc.detail)
+                elif now - created_at.replace(tzinfo=None) >= EXPIRE_AFTER:
+                    await db.execute(
+                        update(PaymentOrder)
+                        .where(PaymentOrder.order_no == order_no, PaymentOrder.status == "pending")
+                        .values(status="expired")
+                    )
+                    await db.commit()
+            except Exception as exc:
+                logger.warning("reconcile: failed for order %s: %s", order_no, exc)
 
     return confirmed
 

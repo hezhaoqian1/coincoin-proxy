@@ -70,6 +70,9 @@ async def confirm_paid_order(
             select(PaymentOrder)
             .where(PaymentOrder.order_no == order_no)
             .with_for_update()
+            # The caller may have loaded this order before asking the gateway; without
+            # this the locked read keeps that stale status and could credit twice.
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if not order:

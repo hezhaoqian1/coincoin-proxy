@@ -249,7 +249,8 @@ class Settings(BaseSettings):
     epay_api_url: str = ""
     epay_pid: str = ""
     epay_key: str = ""
-    epay_site_name: str = "CoinCoin"
+    epay_site_name: str = "CoinCoin"  # shown to payers as part of the product name
+    epay_pay_types: str = "alipay"  # comma separated: alipay,wxpay (must be enabled at the gateway)
     # Legacy bird-alipay query bridge. Kept only as an optional fallback path.
     pay_base_url: str = ""
     rmb_to_cents_rate: float = 14.0  # 1 RMB ≈ 14 cents ($0.14)

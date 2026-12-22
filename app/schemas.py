@@ -386,7 +386,7 @@ class ReferralCodeUpdateRequest(BaseModel):
 
 class OrderCreateRequest(BaseModel):
     money: str = Field(..., description="支付金额（元），如 '9.90'")
-    name: str = Field(default="CoinCoin 美金额度", description="商品名称")
+    name: str = Field(default="CoinCoin 美金额度", description="已忽略，商品名称由服务端生成")
     pay_type: str = Field(default="alipay", description="支付方式: alipay / wxpay")
     product_id: Optional[str] = Field(default=None, description="美金额度产品 ID")
 
@@ -398,7 +398,7 @@ class OrderCreateResponse(BaseModel):
 
 class OrderConfirmRequest(BaseModel):
     order_no: str = Field(..., description="proxy 侧订单号")
-    proof_url: Optional[str] = Field(default=None, description="支付成功回跳 URL，包含签名与支付结果参数")
+    proof_url: Optional[str] = Field(default=None, description="支付成功回跳 URL，仅 confirm-return 使用")
 
 class OrderConfirmResponse(BaseModel):
     success: bool

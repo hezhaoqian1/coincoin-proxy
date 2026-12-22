@@ -6189,7 +6189,7 @@ async def list_payment_orders(
 @router.post("/payment-orders/{order_no}/force-confirm", dependencies=[Depends(admin_guard)])
 async def force_confirm_order(order_no: str, db: AsyncSession = Depends(get_db)):
     """Admin 手动补单：查询支付服务验证后强制入账。"""
-    from .payment import _attach_available_balance, _confirm_with_query_fallback
+    from .payment import _attach_available_balance, confirm_order_with_gateway
 
     order = (
         await db.execute(select(PaymentOrder).where(PaymentOrder.order_no == order_no))
@@ -6219,7 +6219,7 @@ async def force_confirm_order(order_no: str, db: AsyncSession = Depends(get_db))
         }
 
     try:
-        result = await _confirm_with_query_fallback(order_no, db)
+        result = await confirm_order_with_gateway(order_no, db)
     except HTTPException as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     result = await _attach_available_balance(result, db)

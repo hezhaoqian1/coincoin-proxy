@@ -12,6 +12,7 @@ import app.admin as admin_module
 import app.payment as payment_module
 import app.webhook as webhook_module
 from app.billing import CREDIT_CATALOGS, CREDIT_PRODUCTS_BY_ID, PaymentProduct
+from app.epay import EpayPaidOrder
 from app.models import (
     CreditBalance,
     PaymentOrder,
@@ -51,6 +52,9 @@ class _FakeDB:
         if not self.execute_results:
             raise AssertionError("unexpected execute call")
         return self.execute_results.pop(0)
+
+    async def scalar(self, _query):
+        return 0  # no unpaid orders yet
 
     def add(self, obj):
         self.added.append(obj)
@@ -463,6 +467,11 @@ class CreditPaymentTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(webhook_module, "verify_epay_callback_params", return_value=callback),
+            patch.object(
+                payment_module,
+                "fetch_paid_order",
+                AsyncMock(return_value=EpayPaidOrder(order.order_no, "trade_webhook", order.amount_rmb)),
+            ),
             patch("app.payment_common.grant_permanent_credit", AsyncMock(return_value=SimpleNamespace())),
             patch(
                 "app.payment_common.create_station_commission_entry_for_confirmed_order",
@@ -548,7 +557,7 @@ class CreditPaymentTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 payment_module,
-                "_confirm_with_query_fallback",
+                "confirm_order_with_gateway",
                 AsyncMock(return_value=result),
             ),
             patch.object(

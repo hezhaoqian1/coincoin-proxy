@@ -1,30 +1,36 @@
 """
 支付订单：由 CoinCoin 统一创建、验签确认、幂等入账
 - POST /v1/orders/create  — 前端带 API Key 调用，proxy 生成订单入库并直连 Epay 生成 pay_url
-- POST /v1/orders/confirm — 兜底补单：优先使用支付回跳 proof URL 验签，必要时再尝试查单兜底
+- POST /v1/orders/confirm — 前端轮询到账：向支付网关查单，网关确认已付款才入账
+- POST /v1/orders/confirm-return — 未登录的支付回跳：先验签，再同样向网关查单
 """
 import logging
-from datetime import datetime
+import secrets
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import settings
 from .db import get_db
 from .epay import (
+    EpayGatewayError,
+    EpayOrderUnpaidError,
     EpayVerificationError,
     build_epay_submit_url,
+    enabled_pay_types,
     epay_configured,
     extract_epay_params_from_proof_url,
-    query_epay_order,
+    fetch_paid_order,
     verify_epay_callback_params,
 )
 from .billing import (
     CREDIT_CATALOG_VERSION,
     CREDIT_PURCHASE_ACTION,
     BillingError,
+    PaymentProduct,
     credit_product_by_id,
     validate_product_purchase,
 )
@@ -46,6 +52,9 @@ router = APIRouter(prefix="/v1", tags=["payment"])
 logger = logging.getLogger("coincoin.payment")
 
 CONFIRM_RATE_LIMIT = 30  # per user per minute
+CREATE_RATE_LIMIT = 6  # per user per minute
+MAX_PENDING_ORDERS_PER_HOUR = 10  # per user; unpaid orders each cost gateway lookups
+ORDER_QUERY_RATE_LIMIT = 20  # gateway lookups per order per minute from browser polling
 
 
 def _public_base_url(request: Request) -> str:
@@ -82,30 +91,57 @@ def _translate_confirm_error(exc: PaymentConfirmError) -> HTTPException:
     return HTTPException(status.HTTP_400_BAD_REQUEST, exc.detail)
 
 
-async def _confirm_with_query_fallback(order_no: str, db: AsyncSession):
-    data = await query_epay_order(order_no)
-    if str(data.get("code", "")) == "-1":
-        logger.warning("epay query fallback unavailable for %s: %s", order_no, data)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, data.get("msg", "payment query unavailable"))
-    trade_status = str(data.get("trade_status", "")).upper()
-    if str(data.get("status")) != "1" and trade_status != "TRADE_SUCCESS":
-        raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, "payment not completed")
-
-    trade_no = str(data.get("trade_no", "")).strip()
-    money = str(data.get("money", "")).strip()
-    if not trade_no or not money:
-        logger.warning("epay query fallback missing fields for %s: %s", order_no, data)
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "payment query response incomplete")
+async def confirm_order_with_gateway(order_no: str, db: AsyncSession, *, timeout: float = 10.0) -> dict:
+    """Credit an order only after the payment gateway itself reports it as paid."""
+    try:
+        paid = await fetch_paid_order(order_no, timeout=timeout)
+    except EpayOrderUnpaidError as exc:
+        raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, "payment not completed") from exc
+    except EpayGatewayError as exc:
+        logger.warning("payment gateway lookup failed for %s: %s", order_no, exc)
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "payment query unavailable") from exc
 
     try:
         return await confirm_paid_order(
             order_no=order_no,
-            money=money,
-            trade_no=trade_no,
+            money=paid.money,
+            trade_no=paid.trade_no,
             db=db,
         )
     except PaymentConfirmError as exc:
+        logger.error(
+            "paid order %s could not be credited: %s (gateway money=%s trade_no=%s)",
+            order_no, exc.detail, paid.money, paid.trade_no,
+        )
         raise _translate_confirm_error(exc) from exc
+
+
+async def _confirm_polled_order(order_no: str, db: AsyncSession) -> dict:
+    """Same check for browser polling, without forwarding every poll to the gateway."""
+    if not await rate_limiter.allow(f"order_query:{order_no}", ORDER_QUERY_RATE_LIMIT):
+        raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, "payment not completed")
+    return await confirm_order_with_gateway(order_no, db)
+
+
+def _gateway_product_name(product: PaymentProduct) -> str:
+    """Payer-visible product name. Server-made: client text must never be signed."""
+    price = format(product.money_decimal.normalize(), "f")
+    return f"{settings.epay_site_name} API 调用额度 {price}元档".strip()
+
+
+async def _pending_orders_last_hour(db: AsyncSession, user_id: str) -> int:
+    return int(
+        await db.scalar(
+            select(func.count())
+            .select_from(PaymentOrder)
+            .where(
+                PaymentOrder.user_id == user_id,
+                PaymentOrder.status == "pending",
+                PaymentOrder.created_at >= datetime.utcnow() - timedelta(hours=1),
+            )
+        )
+        or 0
+    )
 
 
 def _response_from_confirm_result(result: dict, message: str) -> OrderConfirmResponse:
@@ -136,17 +172,6 @@ async def _attach_available_balance(result: dict, db: AsyncSession) -> dict:
     return result
 
 
-async def _create_station_commission_for_confirmed_order(order_no: str, db: AsyncSession) -> None:
-    try:
-        refreshed_order_result = await db.execute(select(PaymentOrder).where(PaymentOrder.order_no == order_no))
-        refreshed_order = getattr(refreshed_order_result, "scalar_one_or_none", lambda: None)()
-        if refreshed_order:
-            await create_station_commission_entry_for_confirmed_order(db, refreshed_order)
-            await db.commit()
-    except Exception:
-        logger.exception("failed to create station commission entry for %s", order_no)
-
-
 async def _confirm_order_with_signed_proof(payload: OrderConfirmRequest, db: AsyncSession) -> dict:
     if not payload.proof_url:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "payment proof URL is required")
@@ -161,18 +186,7 @@ async def _confirm_order_with_signed_proof(payload: OrderConfirmRequest, db: Asy
     if callback_params["out_trade_no"] != payload.order_no:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "payment proof does not match this order")
 
-    try:
-        result = await confirm_paid_order(
-            order_no=payload.order_no,
-            money=callback_params["money"],
-            trade_no=callback_params["trade_no"],
-            db=db,
-        )
-    except PaymentConfirmError as exc:
-        raise _translate_confirm_error(exc) from exc
-
-    await _create_station_commission_for_confirmed_order(payload.order_no, db)
-    return result
+    return await _confirm_polled_order(payload.order_no, db)
 
 
 def _payment_order_payload(order: PaymentOrder) -> dict:
@@ -187,6 +201,7 @@ def _payment_order_payload(order: PaymentOrder) -> dict:
         "purchase_action": getattr(order, "purchase_action", None),
         "promised_credit_cents": getattr(order, "promised_credit_cents", None),
         "status": order.status,
+        "pay_type": getattr(order, "pay_type", None),
         "trade_no": order.trade_no,
         "created_at": order.created_at,
         "confirmed_at": order.confirmed_at,
@@ -236,40 +251,41 @@ async def create_order(
     if not epay_configured():
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "payment service is not configured")
 
-    if not await rate_limiter.allow(f"order_create:{user_id}", CONFIRM_RATE_LIMIT):
-        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "too many order requests")
+    if payload.pay_type not in enabled_pay_types():
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "unsupported payment method")
+
+    if not await rate_limiter.allow(f"order_create:{user_id}", CREATE_RATE_LIMIT):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "下单太频繁，请一分钟后再试")
 
     try:
+        expected_cents = quote_payment_cents(payload.money, payload.product_id)
         product = credit_product_by_id(payload.product_id)
-        if product:
-            normalized_money = await validate_product_purchase(
-                user_id=user_id,
-                product=product,
-                money=payload.money,
-                db=db,
-            )
-            payload.money = normalized_money
-            expected_cents = product.balance_cents
-        else:
-            expected_cents = quote_payment_cents(payload.money, payload.product_id)
+        money = await validate_product_purchase(
+            user_id=user_id,
+            product=product,
+            money=payload.money,
+            db=db,
+        )
     except BillingError as exc:
         raise _translate_confirm_error(PaymentConfirmError(exc.detail, status_code=exc.status_code)) from exc
     except PaymentConfirmError as exc:
         raise _translate_confirm_error(exc) from exc
-    if expected_cents <= 0:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid money amount")
 
-    order_no = f"CC_{int(datetime.utcnow().timestamp())}_{generate_id('')[:8]}"
+    if await _pending_orders_last_hour(db, user_id) >= MAX_PENDING_ORDERS_PER_HOUR:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "未支付的订单过多，请先完成支付或稍后再试")
+
+    # The gateway accepts at most 32 characters.
+    order_no = f"CC_{int(datetime.utcnow().timestamp())}_{secrets.token_hex(8)}"
 
     base = _public_base_url(request)
     notify_url = f"{base}/webhook/pay-notify"
-    return_url = f"{base}/pay/return?order_no={order_no}"
+    return_url = f"{base}/pay/return"  # the gateway appends its own query and rejects ours
 
     try:
         pay_url = build_epay_submit_url(
             out_trade_no=order_no,
-            name=payload.name,
-            money=payload.money,
+            name=_gateway_product_name(product),
+            money=money,
             pay_type=payload.pay_type,
             notify_url=notify_url,
             return_url=return_url,
@@ -282,14 +298,16 @@ async def create_order(
         id=generate_id("po_"),
         user_id=user_id,
         order_no=order_no,
-        amount_rmb=payload.money,
+        amount_rmb=money,
         add_balance_cents=expected_cents,
-        product_id=payload.product_id or "",
+        product_id=product.id,
         catalog_version=CREDIT_CATALOG_VERSION,
         purchase_action=CREDIT_PURCHASE_ACTION,
         promised_credit_cents=expected_cents,
         status="pending",
         pay_url=pay_url,
+        pay_type=payload.pay_type,
+        gateway_pid=str(settings.epay_pid),
     )
     try:
         await attach_station_to_order(db, order, user_id)
@@ -303,14 +321,14 @@ async def create_order(
         raise HTTPException(status.HTTP_409_CONFLICT, "duplicate order") from exc
 
     logger.info(
-        "Order created: %s user=%s rmb=%s cents=%d notify=%s return=%s",
-        order_no, user_id, payload.money, expected_cents, notify_url, return_url,
+        "Order created: %s user=%s rmb=%s cents=%d type=%s notify=%s return=%s",
+        order_no, user_id, money, expected_cents, payload.pay_type, notify_url, return_url,
     )
 
     return OrderCreateResponse(
         order_no=order_no,
         pay_url=pay_url,
-        amount_rmb=payload.money,
+        amount_rmb=money,
         expected_cents=expected_cents,
     )
 
@@ -347,16 +365,7 @@ async def confirm_order(
             raise _translate_confirm_error(exc) from exc
         return _response_from_confirm_result(await _attach_available_balance(result, db), "order already confirmed")
 
-    if payload.proof_url:
-        result = await _confirm_order_with_signed_proof(payload, db)
-        message = "order already confirmed" if result.get("already_confirmed") else "recharge success"
-        return _response_from_confirm_result(await _attach_available_balance(result, db), message)
-
-    try:
-        result = await _confirm_with_query_fallback(payload.order_no, db)
-    except HTTPException:
-        raise
-    await _create_station_commission_for_confirmed_order(payload.order_no, db)
+    result = await _confirm_polled_order(payload.order_no, db)
     message = "order already confirmed" if result.get("already_confirmed") else "recharge success"
     return _response_from_confirm_result(await _attach_available_balance(result, db), message)
 

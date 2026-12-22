@@ -1,8 +1,9 @@
 """
 支付回调 Webhook 接口
 - /webhook/recharge        — 旧的手工充值（webhook_secret 鉴权）
-- /webhook/pay-notify      — Epay 异步通知（主路径自动入账）
+- /webhook/pay-notify      — Epay 异步通知（主路径自动入账）：验签后再向网关查单
 """
+import hmac
 import logging
 from datetime import datetime
 
@@ -15,13 +16,17 @@ from .db import get_db
 from .epay import EpayVerificationError, verify_epay_callback_params
 from .finance_summary import ensure_finance_summary_initialized, increment_finance_summary
 from .models import RechargeLog, User
-from .payment_common import PaymentConfirmError, confirm_paid_order
+from .payment import confirm_order_with_gateway
 from .schemas import RechargeRequest, RechargeResponse
 from .security import generate_id
 from .config import settings
 
 router = APIRouter(prefix="/webhook", tags=["webhook"])
 logger = logging.getLogger("coincoin.webhook")
+
+DEFAULT_WEBHOOK_SECRET = type(settings).model_fields["webhook_secret"].default
+# The gateway gives up on a notification after 5 seconds, then retries it.
+NOTIFY_LOOKUP_TIMEOUT_SECONDS = 4.0
 
 
 def verify_webhook_secret(request: Request):
@@ -30,7 +35,8 @@ def verify_webhook_secret(request: Request):
     if not auth.startswith("Bearer "):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing authorization")
     token = auth[7:]
-    if token != settings.webhook_secret:
+    secret = settings.webhook_secret
+    if not secret or secret == DEFAULT_WEBHOOK_SECRET or not hmac.compare_digest(token.encode(), secret.encode()):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="invalid webhook secret")
 
 
@@ -175,25 +181,27 @@ async def _collect_notify_params(request: Request) -> dict[str, str]:
 
 async def _handle_pay_notify(request: Request, db: AsyncSession) -> PlainTextResponse:
     params = await _collect_notify_params(request)
-    logger.info("pay-notify received params=%s", params)
 
     try:
         callback = verify_epay_callback_params(params, require_success=True)
     except EpayVerificationError as exc:
-        logger.warning("pay-notify verification failed: %s params=%s", exc.detail, params)
+        logger.warning(
+            "pay-notify verification failed: %s order=%r trade_no=%r money=%r",
+            exc.detail, params.get("out_trade_no"), params.get("trade_no"), params.get("money"),
+        )
         return PlainTextResponse("fail", status_code=400)
 
     try:
-        result = await confirm_paid_order(
-            order_no=callback["out_trade_no"],
-            money=callback["money"],
-            trade_no=callback["trade_no"],
-            db=db,
+        result = await confirm_order_with_gateway(
+            callback["out_trade_no"], db, timeout=NOTIFY_LOOKUP_TIMEOUT_SECONDS
         )
-    except PaymentConfirmError as exc:
-        status_code = 409 if exc.status_code == 409 else 400 if exc.status_code == 400 else 404
-        logger.warning("pay-notify confirm failed: %s callback=%s", exc.detail, callback)
-        return PlainTextResponse("fail", status_code=status_code)
+    except HTTPException as exc:
+        # Anything but "success" makes the gateway retry; reconcile covers the rest.
+        logger.warning(
+            "pay-notify not credited: %s order=%s trade_no=%s money=%s",
+            exc.detail, callback["out_trade_no"], callback["trade_no"], callback["money"],
+        )
+        return PlainTextResponse("fail", status_code=exc.status_code)
 
     logger.info(
         "pay-notify confirmed order=%s trade_no=%s already_confirmed=%s",
