@@ -3,7 +3,7 @@ type: reference
 status: active
 owner: platform
 audience: [developer, operator]
-updated: 2026-11-11
+updated: 2026-12-22
 canonical_for: claude-pricing
 ---
 
@@ -22,9 +22,11 @@ Claude 价格以本文为准。[Claude Code Upstream Runbook](../operations/clau
 | `claude-fable-5-2`（部署后生效） | $8 / $40 | **$32** | $0.80 | $40 | **$160** |
 | `claude-fable-5-1` | $10 / $50 | **$40** | $1.00 | $50 | **$200** |
 | `claude-fable-5` | $10 / $50 | **$40** | $4.00 | $40 | **$200** |
+| `claude-opus-5-6`（部署后生效） | $4 / $20 | **$16** | $0.80 | $20 | **$80** |
 | `claude-opus-5-5` | $4 / $20 | **$16** | $0.80 | $20 | **$80** |
 | `claude-opus-5` | $5 / $25 | **$20** | $2.00 | $25 | **$100** |
 | `claude-opus-4-8`、`claude-opus-4.8`、`claude-opus-4-7`、`claude-opus-4.7`、`claude-opus-4-6`、`claude-opus-4.6`、`claude-opus-4.5`、`best`、`default`、`opus[1m]`、`opusplan` | $5 / $25 | **$20** | $2.00 | $20 | **$100** |
+| `claude-sonnet-5-6`（部署后生效） | $2 / $10 | **$8** | $0.40 | $10 | **$40** |
 | `claude-sonnet-5-5` | $2 / $10 | **$8** | $0.80 | $10 | **$40** |
 | `claude-sonnet-5`、`claude-sonnet-4-6`、`claude-sonnet-4.6`、`claude-sonnet-4.5`、`claude-sonnet-4`、`sonnet[1m]` | $3 / $15 | **$12** | $1.20 | $12 | **$60** |
 | `claude-haiku-5-5` | $0.10 / $0.50 | **$0.40** | $0.04 | $0.50 | **$2** |
@@ -47,7 +49,7 @@ Claude 价格以本文为准。[Claude Code Upstream Runbook](../operations/clau
 1. **基础价**：存在 `config/model_catalog.json`，单位是**美分 / 百万 tokens**，可以用 `COINCOIN_CLAUDE_*_PRICE` 环境变量覆盖。这些变量只能填官方基础价。如果填零售价再乘倍率，就会重复加价。
 2. **倍率**：后台覆盖（`/admin/model-pricing/{model_id}`，存在各站自己数据库的 `coincoin_model_pricing_overrides` 表里）优先；没有覆盖时用目录里的 `pricing.model_multiplier`。两者不会叠乘。
 
-目前只有 `claude-sonnet-5-5`、`claude-haiku-5-5`、`claude-fable-5-2` 在目录里写了 `model_multiplier: 4.0`，其余 Claude 模型的目录默认值是 1。**这些模型的 4 倍完全来自后台覆盖。** 删除它们的覆盖（`DELETE /admin/model-pricing/{model_id}`）会让零售价掉回官方原价。
+目前只有 `claude-opus-5-6`、`claude-sonnet-5-6`、`claude-sonnet-5-5`、`claude-haiku-5-5`、`claude-fable-5-2` 在目录里写了 `model_multiplier: 4.0`，其余 Claude 模型的目录默认值是 1。**这些模型的 4 倍完全来自后台覆盖。** 删除它们的覆盖（`DELETE /admin/model-pricing/{model_id}`）会让零售价掉回官方原价。
 
 主站和 datayes 是两个独立的数据库，后台覆盖要分别改。目录里写的倍率会同时作用于两站。
 
@@ -89,5 +91,6 @@ done
 
 ## 变更记录
 
+- **2026-12-22**：新增 `claude-opus-5-6` 和 `claude-sonnet-5-6`（Anthropic 2026-12-21 发布），目录自带 4 倍，缓存读取按官方 0.05 倍。`claude-sonnet-5-6` 的缓存读取因此是 $0.40，低于 `claude-sonnet-5-5` 现行的 $0.80（见「已知差异」）。
 - **2026-11-11**：统一为 4 倍。主站 `claude-opus-5-5` 从 5 倍改为 4 倍（降价），`opusplan` 从 1 倍改为 4 倍；datayes 全部 26 个 Claude 模型从 3.5 倍改为 4 倍。新增 `claude-fable-5-2`，目录自带 4 倍。只修改了 `model_multiplier`，缓存倍率和基础价没有变化。
 - 旧版 `docs/architecture/claude-code-upstream-runbook.md` 中记录的「生产倍率 6.0」已经作废。
