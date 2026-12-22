@@ -37,7 +37,9 @@ from .openai_images import (
 from .responses_image_tool import ResponsesImageToolBridge, rewrite_image_history
 from .responses_stream_only import post_responses_json
 from .upstream_errors import is_insufficient_balance_error
-from .channel_router import channel_router, should_record_failure as should_record_channel_failure
+from .channel_router import (
+    MODEL_MISSING_ERROR, channel_router, is_model_missing, should_record_failure as should_record_channel_failure,
+)
 from .db import SessionLocal, get_db
 from .distributed_state import (
     key_cache_invalidation_shared,
@@ -104,6 +106,7 @@ CHANNEL_FALLBACK_RETRY_ERRORS = frozenset({
     "upstream_stream_failed",
     "upstream_stream_incomplete",
     "upstream_first_output_timeout",
+    MODEL_MISSING_ERROR,
 })
 _RESPONSES_STREAM_PRELUDE_EVENTS = frozenset({"response.created", "response.in_progress", "response.queued"})
 _RESPONSES_STREAM_TERMINAL_EVENTS = frozenset({
@@ -3933,7 +3936,12 @@ async def _proxy_responses_payload(
                 legacy_suffix = str(status_code) if (
                     not failed_channel_id or should_record_channel_failure(status_code)
                 ) else ""
-                if _advance_stream_fallback(str(status_code), status_code=status_code, legacy_suffix=legacy_suffix):
+                if _advance_stream_fallback(
+                    str(status_code),
+                    status_code=status_code,
+                    error_code=MODEL_MISSING_ERROR if is_model_missing(status_code, error_body) else "",
+                    legacy_suffix=legacy_suffix,
+                ):
                     _err_body = await _close_stream_for_retry(upstream)
                     logger.warning("provider channel stream %s returned %s: %s; falling back",
                                    failed_channel_id, status_code, _err_body[:500])
@@ -4309,6 +4317,7 @@ async def _proxy_responses_payload(
             route_fallback_cfg, route_fallback_reason = _select_provider_or_system_fallback(
                 str(upstream.status_code),
                 status_code=upstream.status_code,
+                error_code=MODEL_MISSING_ERROR if is_model_missing(upstream.status_code, upstream.text) else "",
             )
             if route_fallback_cfg is not None:
                 _record_current_failure(status_code=upstream.status_code, cooldown_seconds=cooldown)

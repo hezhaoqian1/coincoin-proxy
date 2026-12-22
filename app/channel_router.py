@@ -396,4 +396,37 @@ def should_record_failure(status_code: int) -> bool:
     return status_code in {408, 409, 429} or status_code >= 500
 
 
+MODEL_MISSING_ERROR = "upstream_model_missing"
+_MODEL_MISSING_MARKERS = (
+    "model_not_found",
+    "model not found",
+    "not supported by any configured account",
+    "no available channel",
+    "is not available for this group",
+)
+# 404s about something the caller referenced; no other channel has it either.
+_CALLER_REFERENCE_MARKERS = (
+    "previous_response",
+    "previous response",
+    "item with id",
+    "file with id",
+    "no such file",
+)
+
+
+def is_model_missing(status_code: int, body: bytes | str = b"") -> bool:
+    """The channel does not serve this model, so another channel may.
+
+    Models are checked against our catalog before a request is sent, so an
+    upstream that does not know the model is a channel problem. It says nothing
+    about the channel's other models: switch, but leave its health alone.
+    """
+    if status_code not in {400, 404}:
+        return False
+    text = (body.decode("utf-8", errors="replace") if isinstance(body, bytes) else str(body or "")).lower()
+    if any(marker in text for marker in _MODEL_MISSING_MARKERS):
+        return True
+    return status_code == 404 and not any(marker in text for marker in _CALLER_REFERENCE_MARKERS)
+
+
 channel_router = ChannelRouter(shared_namespace="provider_channels")

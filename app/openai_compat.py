@@ -54,7 +54,7 @@ from .proxy import (
     _responses_stream_outcome, _upstream_error_object, _upstream_transport_error_code,
     _wait_for_stream_send,
 )
-from .channel_router import should_record_failure as should_record_channel_failure
+from .channel_router import MODEL_MISSING_ERROR, is_model_missing, should_record_failure as should_record_channel_failure
 from .router import (
     CLAUDE_COMPAT_PROVIDER_KIRO_GO,
     ModelCapabilityError,
@@ -2048,7 +2048,12 @@ async def chat_completions(request: Request, db: AsyncSession = Depends(get_db))
                 legacy_suffix = str(status_code) if (
                     not failed_channel_id or should_record_channel_failure(status_code)
                 ) else ""
-                if _advance_stream_fallback(str(status_code), status_code=status_code, legacy_suffix=legacy_suffix):
+                if _advance_stream_fallback(
+                    str(status_code),
+                    status_code=status_code,
+                    error_code=MODEL_MISSING_ERROR if is_model_missing(status_code, error_body) else "",
+                    legacy_suffix=legacy_suffix,
+                ):
                     try:
                         await upstream.aclose()
                     except Exception:
@@ -2441,6 +2446,7 @@ async def chat_completions(request: Request, db: AsyncSession = Depends(get_db))
             route_fallback_cfg, route_fallback_reason = _select_provider_or_system_fallback(
                 str(upstream.status_code),
                 status_code=upstream.status_code,
+                error_code=MODEL_MISSING_ERROR if is_model_missing(upstream.status_code, upstream.text) else "",
             )
             if route_fallback_cfg is not None:
                 _record_current_failure(status_code=upstream.status_code)

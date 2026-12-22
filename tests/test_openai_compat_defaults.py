@@ -2742,6 +2742,64 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
     def _channel_cooling_down(self, channel_id: str) -> bool:
         return float(channel_router.channel_state(channel_id).get("cooldown_until") or 0) > time.time()
 
+    _MODEL_MISSING_BODY = {
+        "error": {
+            "message": 'Model "gpt-5.5" is not supported by any configured account in this group',
+            "type": "model_not_found",
+        }
+    }
+
+    async def test_non_stream_requests_move_past_channels_without_the_model(self) -> None:
+        for path, endpoint, module, body in (
+            ("/v1/responses", "responses", proxy_module, {"input": "Say OK"}),
+            ("/v1/chat/completions", "chat/completions", openai_module, {"messages": [{"role": "user", "content": "Say OK"}]}),
+        ):
+            with self.subTest(path=path):
+                self._configure_responses_stream_channels("primary", "backup", "tertiary", endpoint=endpoint)
+                upstream_client = _RecordingClient(
+                    [
+                        _FakeUpstreamResponse(self._MODEL_MISSING_BODY, status_code=404),
+                        _FakeUpstreamResponse(self._MODEL_MISSING_BODY, status_code=404),
+                        _FakeUpstreamResponse(_ok_stream_events("resp_third")[2]["response"]),
+                    ]
+                )
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    with patch.object(module, "authorize_request", AsyncMock(return_value=self.fake_user)), patch.object(
+                        module, "get_http_client", AsyncMock(return_value=upstream_client)
+                    ), patch.object(module.usage_buffer, "add", AsyncMock()) as add_usage:
+                        response = await client.post(
+                            path, headers={"Authorization": "Bearer sk_cc_test"}, json={"model": "gpt-5.5", **body}
+                        )
+
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(len(upstream_client.calls), 3)
+                self.assertEqual(add_usage.await_args.kwargs["channel_id"], "ch_stream_tertiary")
+                self.assertEqual(add_usage.await_args.kwargs["route_reason"], "channel_fallback:404")
+                self.assertFalse(self._channel_cooling_down("ch_stream_primary"))
+
+    async def test_streams_move_past_several_channels_without_the_model(self) -> None:
+        for endpoint, post in (
+            ("responses", self._post_responses_stream),
+            ("chat/completions", self._post_chat_stream),
+        ):
+            with self.subTest(endpoint=endpoint):
+                self._configure_responses_stream_channels("primary", "backup", "tertiary", endpoint=endpoint)
+                upstream_client = _RecordingStreamClient(
+                    [
+                        _FakeUpstreamResponse(self._MODEL_MISSING_BODY, status_code=404),
+                        _FakeUpstreamResponse(self._MODEL_MISSING_BODY, status_code=404),
+                        _FakeSseResponse(_ok_stream_events("resp_third")),
+                    ]
+                )
+
+                response, add_usage = await post(upstream_client)
+
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(len([call for call in upstream_client.calls if "url" in call]), 3)
+                self.assertEqual(add_usage.await_args.kwargs["channel_id"], "ch_stream_tertiary")
+                self.assertFalse(self._channel_cooling_down("ch_stream_primary"))
+
     async def test_responses_stream_moves_past_upstream_auth_error_and_rate_limit(self) -> None:
         self._configure_responses_stream_channels("primary", "backup", "tertiary")
         upstream_client = _RecordingStreamClient(
