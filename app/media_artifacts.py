@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .db import get_db
-from .media_store import media_artifact_storage_path
-from .models import MediaArtifact
+from .media_store import IMAGE_JOB_SOURCE, job_result_image
+from .models import ImageJob, MediaArtifact, MediaArtifactBlob
 from .proxy import authenticate_user
 
 
@@ -92,10 +93,24 @@ async def get_media_artifact_content(
         metadata = json.loads(item.metadata_json or "{}")
     except Exception:
         metadata = {}
-    storage_name = str(metadata.get("storage_name") or "").strip()
-    path = media_artifact_storage_path(storage_name)
-    if path is None or not path.is_file():
+    if item.source_type == IMAGE_JOB_SOURCE:
+        result_payload_json = (
+            await db.execute(
+                select(ImageJob.result_payload_json).where(ImageJob.id == item.source_id, ImageJob.user_id == user.id)
+            )
+        ).scalar_one_or_none()
+        content = await asyncio.to_thread(job_result_image, result_payload_json, int(metadata.get("index") or 0))
+    else:
+        content = (
+            await db.execute(select(MediaArtifactBlob.content).where(MediaArtifactBlob.artifact_id == item.id))
+        ).scalar_one_or_none()
+    if not content:
         raise HTTPException(status_code=404, detail="media artifact content not found")
 
     content_type = str(metadata.get("content_type") or "application/octet-stream").strip()
-    return FileResponse(path, media_type=content_type, headers={"cache-control": "private, max-age=86400"})
+    # An artifact never changes, so browsers need not download it again.
+    return Response(
+        content,
+        media_type=content_type,
+        headers={"cache-control": "private, max-age=2592000, immutable"},
+    )

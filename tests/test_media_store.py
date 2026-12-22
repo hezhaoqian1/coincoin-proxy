@@ -1,11 +1,9 @@
 import unittest
 import json
-import tempfile
 from datetime import datetime
 
-from app.config import settings
-from app.media_store import extract_media_urls, record_media_artifacts
-from app.models import MediaArtifact
+from app.media_store import extract_media_urls, job_result_image, record_media_artifacts
+from app.models import MediaArtifact, MediaArtifactBlob
 
 
 class _FakeSession:
@@ -79,32 +77,68 @@ class MediaStoreTests(unittest.TestCase):
 
 
 class MediaStoreAsyncTests(unittest.IsolatedAsyncioTestCase):
-    async def test_records_b64_image_as_short_content_url(self) -> None:
-        original_dir = settings.media_artifact_storage_dir
-        with tempfile.TemporaryDirectory() as tmpdir:
-            try:
-                settings.media_artifact_storage_dir = tmpdir
-                session = _FakeSession()
-                created = await record_media_artifacts(
-                    session,
-                    user_id="u_test",
-                    api_key_id="k_test",
-                    media_type="image",
-                    endpoint="image-jobs/generations",
-                    model="gpt-image-2",
-                    provider_model="gpt-image-2",
-                    payload={"data": [{"b64_json": "iVBORw0KGgo="}]},
-                    source_type="image_job",
-                    source_id="ij_test",
-                    cost_cents=110,
-                    completed_at=datetime.utcnow(),
-                )
-            finally:
-                settings.media_artifact_storage_dir = original_dir
+    async def _record(self, source_type: str, payload: dict) -> tuple[int, list]:
+        session = _FakeSession()
+        created = await record_media_artifacts(
+            session,
+            user_id="u_test",
+            api_key_id="k_test",
+            media_type="image",
+            endpoint="images/generations",
+            model="gpt-image-2",
+            provider_model="gpt-image-2",
+            payload=payload,
+            source_type=source_type,
+            source_id="src_test",
+            cost_cents=110,
+            completed_at=datetime.utcnow(),
+        )
+        return created, session.items
 
+    async def test_request_images_are_stored_in_the_database(self) -> None:
+        created, items = await self._record(
+            "request",
+            {"data": [{"b64_json": "iVBO\nRw0KGgo="}, {"b64_json": "%%%"}, {"url": "data:image/webp;base64,UklGRg=="}]},
+        )
+        self.assertEqual(created, 2)
+        artifacts = [item for item in items if isinstance(item, MediaArtifact)]
+        blobs = [item for item in items if isinstance(item, MediaArtifactBlob)]
+        self.assertEqual({blob.content.name for blob in blobs}, {"from_base64"})
+        self.assertEqual([[arg.value for arg in blob.content.clauses] for blob in blobs], [["iVBO\nRw0KGgo="], ["UklGRg=="]])
+        self.assertEqual([blob.artifact_id for blob in blobs], [artifact.id for artifact in artifacts])
+        self.assertEqual({blob.user_id for blob in blobs}, {"u_test"})
+        self.assertEqual(json.loads(artifacts[1].metadata_json)["content_type"], "image/webp")
+
+    async def test_job_images_are_read_back_from_the_job_result(self) -> None:
+        payload = {
+            "data": [
+                {"b64_json": "iVBORw0KGgo="},
+                {"url": "https://cdn.example/a.png"},
+                {"b64_json": "%%%"},
+                {"b64_json": "UklGRg=="},
+            ]
+        }
+        created, items = await self._record("image_job", payload)
+        self.assertEqual(created, 3)
+        self.assertFalse([item for item in items if isinstance(item, MediaArtifactBlob)])
+        stored = json.dumps(payload)
+        contents = {
+            json.loads(item.metadata_json)["index"]: job_result_image(stored, json.loads(item.metadata_json)["index"])
+            for item in items
+            if item.url.startswith("/v1/media-artifacts/")
+        }
+        self.assertEqual(contents, {1: b"\x89PNG\r\n\x1a\n", 3: b"RIFF"})
+
+    def test_job_result_image_handles_missing_images(self) -> None:
+        for stored, index in ((None, 0), ("", 0), ("not json", 0), ("[]", 0), ('{"data": []}', 0),
+                              ('{"data": [{"b64_json": "UklGRg=="}]}', 1), ('{"data": [{"b64_json": "UklGRg=="}]}', -1)):
+            self.assertIsNone(job_result_image(stored, index), (stored, index))
+
+    async def test_records_b64_image_as_short_content_url(self) -> None:
+        created, items = await self._record("image_job", {"data": [{"b64_json": "iVBORw0KGgo="}]})
         self.assertEqual(created, 1)
-        self.assertEqual(len(session.items), 1)
-        artifact = session.items[0]
+        self.assertEqual(len(items), 1)
+        artifact = items[0]
         self.assertIsInstance(artifact, MediaArtifact)
         self.assertTrue(artifact.url.startswith("/v1/media-artifacts/"))
         self.assertTrue(artifact.url.endswith("/content"))

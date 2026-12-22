@@ -436,37 +436,32 @@ function ApiMediaRecords({ records, loading, activeTab, setVideoReference }) {
         () => records.filter((record) => record.media_type === activeTab || record.type === activeTab),
         [records, activeTab],
     )
+    const visible = useMemo(() => filtered.slice(0, 12), [filtered])
     const [objectUrls, setObjectUrls] = useState({})
 
     useEffect(() => {
         let active = true
         const createdUrls = []
-        const targets = filtered.filter((record) => record.id && isMediaArtifactContentUrl(record.url))
-        if (targets.length === 0) {
-            setObjectUrls({})
-            return undefined
-        }
-        Promise.all(targets.map(async (record) => {
+        const targets = visible.filter((record) => record.id && isMediaArtifactContentUrl(record.url))
+        setObjectUrls({})
+        targets.forEach(async (record) => {
             try {
                 const objectUrl = await fetchMediaArtifactObjectUrl(record.url)
                 if (!active) {
                     URL.revokeObjectURL(objectUrl)
-                    return [record.id, '']
+                    return
                 }
                 createdUrls.push(objectUrl)
-                return [record.id, objectUrl]
+                setObjectUrls((current) => ({ ...current, [record.id]: objectUrl }))
             } catch {
-                return [record.id, '']
+                // Images older than the retention limit are gone; the card stays without a preview.
             }
-        })).then((entries) => {
-            if (!active) return
-            setObjectUrls(Object.fromEntries(entries.filter(([, url]) => url)))
         })
         return () => {
             active = false
             createdUrls.forEach((url) => URL.revokeObjectURL(url))
         }
-    }, [filtered])
+    }, [visible])
 
     return (
         <div className="wb-api-records">
@@ -478,17 +473,17 @@ function ApiMediaRecords({ records, loading, activeTab, setVideoReference }) {
                 <div className="wb-empty-line">暂无媒体记录</div>
             ) : (
                 <div className="wb-api-grid">
-                    {filtered.slice(0, 12).map((record) => {
-                        const mediaUrl = objectUrls[record.id] || record.url
-                        const thumbUrl = objectUrls[record.id] || record.thumbnail_url || record.url
+                    {visible.map((record) => {
+                        const mediaUrl = objectUrls[record.id] || (isMediaArtifactContentUrl(record.url) ? '' : record.url)
+                        const thumbUrl = objectUrls[record.id] || record.thumbnail_url || mediaUrl
                         return (
                             <div key={record.id || `${record.created_at}_${record.url}`} className="wb-api-card">
                                 <div className="wb-api-thumb">
                                     {(record.media_type || record.type) === 'video' ? (
                                         <video src={mediaUrl} muted playsInline preload="metadata" />
-                                    ) : (
+                                    ) : thumbUrl ? (
                                         <img src={thumbUrl} alt={record.model || 'image'} loading="lazy" />
-                                    )}
+                                    ) : null}
                                 </div>
                                 <div>
                                     <strong>{record.model || '-'}</strong>

@@ -50,6 +50,21 @@ Gemini 图片模型走单独的 CPA / Vertex 通道，不适用下面的规则�
 - 每个任务最多执行 2 次；创建超过 30 分钟的不再重试，标记为 `image_job_interrupted`。
 - 网页端最多等待 12 分钟。
 
+## 历史图片存在哪里
+
+图片都在 MySQL 里，容器磁盘上没有需要保留的图片。重新部署不会丢图，换平台时只需要搬 MySQL。
+
+| 来源 | 图片所在的表 |
+| --- | --- |
+| 异步任务（`source_type=image_job`） | `coincoin_image_jobs.result_payload_json`，和任务结果是同一份，不重复保存 |
+| 同步接口和对话里的图片工具（`source_type=request`） | `coincoin_media_artifact_blobs`，按 `artifact_id` 对应 |
+
+- 列表信息在 `coincoin_media_artifacts`。客户通过 `/v1/media-artifacts/{id}/content` 取图，只能取自己的。
+- `coincoin_media_artifact_blobs` 每个用户只保留最近 200 张，写入新图时删除更早的，防止大量 API 生图占满数据库磁盘。被删的图片返回 404，列表记录保留。异步任务的图片不受这个上限影响。
+- 一张图平均约 1.5 MB。查占用：`SELECT COUNT(*), SUM(LENGTH(content)) FROM coincoin_media_artifact_blobs`。
+- 客户传 `response_format=url` 时只保存上游给的临时地址，过期后打不开。
+- 2026-12-22 之前，同步接口的图片只在容器临时目录里，之前部署时已经丢失，这些旧记录返回 404。
+
 ## GPT 对话里的图片工具
 
 上游渠道对官方 `image_generation` 工具的支持不一致，所以由网关执行（`app/responses_image_tool.py`）：上游看到普通函数 `generate_image`，模型调用后网关去图片渠道生图，客户收到标准的 `image_generation_call`。
@@ -68,6 +83,7 @@ Gemini 图片模型走单独的 CPA / Vertex 通道，不适用下面的规则�
 | `COINCOIN_IMAGE_JOB_CONCURRENCY` | `3` | 每个进程同时处理的异步任务数 |
 | `COINCOIN_RESPONSES_IMAGE_TOOL_ENABLED` | `true` | 关闭后，GPT 文本模型的图片工具会被忽略 |
 | `COINCOIN_IMAGE_NONSTREAM_KEEPALIVE_INTERVAL_SECONDS` | `15` | 同步接口保活间隔 |
+| `COINCOIN_MEDIA_ARTIFACT_KEEP_PER_USER` | `200` | 每个用户在 `coincoin_media_artifact_blobs` 里保留的图片数，`0` 表示全部保留 |
 
 ## 排障
 

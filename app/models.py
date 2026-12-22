@@ -2,7 +2,7 @@ from datetime import date, datetime
 from typing import Optional
 
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, FetchedValue, Float, ForeignKey, Index, JSON, String, Text, UniqueConstraint, text
-from sqlalchemy.dialects.mysql import LONGTEXT
+from sqlalchemy.dialects.mysql import LONGBLOB, LONGTEXT
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -275,6 +275,23 @@ class MediaArtifact(Base):
 
 Index("ix_media_artifacts_user_created", MediaArtifact.user_id, MediaArtifact.created_at.desc())
 Index("ix_media_artifacts_user_type_created", MediaArtifact.user_id, MediaArtifact.media_type, MediaArtifact.created_at.desc())
+
+
+class MediaArtifactBlob(Base):
+    """Image bytes of a media artifact, kept apart so listing artifacts never reads them.
+
+    Async image jobs have no row here: their images are in
+    `coincoin_image_jobs.result_payload_json`.
+    """
+    __tablename__ = "coincoin_media_artifact_blobs"
+
+    artifact_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(32))
+    content: Mapped[bytes] = mapped_column(LONGBLOB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+Index("ix_media_artifact_blobs_user_created", MediaArtifactBlob.user_id, MediaArtifactBlob.created_at)
 
 
 class RechargeLog(Base):
