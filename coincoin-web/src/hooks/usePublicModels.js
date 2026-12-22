@@ -34,6 +34,7 @@ export function usePublicModels() {
     }, [])
 
     const publicModelPriority = {
+        'claude-opus-5-6': -1,
         'claude-opus-5-5': 0,
         'claude-opus-5': 1,
         'claude-opus-4-8': 2,

@@ -367,6 +367,15 @@ Claude Code-only 上游和普通 OpenAI-compatible 上游不完全一样：真�
 
 价格及规格来源：[GPT-6.2 Astra 官方文档](https://developers.openai.com/api/docs/models/gpt-6.2-astra)、[GPT-6.2 Sol 官方文档](https://developers.openai.com/api/docs/models/gpt-6.2-sol)。Astra 比 GPT-6 Astra 便宜 20%，Sol 沿用 GPT-6.1 Sol 价格。缓存写入按官方 30 分钟保留价计费；12 小时保留、Fast/Ultrafast/Batch 与区域处理不单独分档。长上下文档沿用 GPT-6.1 Sol 的 272K 整次请求规则。两款都走 legacy GPT lane，保留 Chat Completions 和 Responses 入口；上下文窗口 `1,050,000`（最大输入 922,000），最大输出 `128,000`，reasoning effort 为 `low`、`medium`（默认）、`high`、`xhigh`、`max`，不支持 `none` / `minimal`。
 
+2026-12-22 新增 `claude-opus-5-6` 和 `claude-sonnet-5-6`（Anthropic 2026-12-21 发布），不替换 5.5 或默认模型：
+
+| 模型 | 官方输入 / 输出（USD / 百万 token） | CoinCoin 倍率 | 实际输入 / 输出 | 缓存读取 / 写入（5m） |
+| --- | --- | --- | --- | --- |
+| `claude-opus-5-6` | $4 / $20 | 4 | $16 / $80 | $0.80 / $20 |
+| `claude-sonnet-5-6` | $2 / $10 | 4 | $8 / $40 | $0.40 / $10 |
+
+价格及规格来源：[Claude Opus 5.6 官方文档](https://platform.claude.com/docs/en/models/opus-5-6/overview)、[Claude Sonnet 5.6 官方文档](https://platform.claude.com/docs/en/models/sonnet-5-6/overview)。4 倍写在目录里，部署后两站直接生效；基础价变量为独立的 `COINCOIN_CLAUDE_OPUS_56_*` 和 `COINCOIN_CLAUDE_SONNET_56_*`。走原生 Anthropic 渠道和 `chat/completions` model route，客户端使用 `/v1/messages`；上下文 `1,000,000`，最大输出 `128,000`，adaptive thinking 常开、默认 medium effort。与 5.5 相比：Sonnet 5.6 不再接受 `between_tools`；带 schema 的请求可能以 `stop_reason: "schema_enforcement_failed"` 结束（HTTP 200）；回传 thinking 块后又修改历史消息会返回 400。这些限制由上游校验，网关不改写请求。thinking 块绑定上游账号，切换渠道后上游会丢弃旧块，请求仍会成功。
+
 2026-11-11 新增 `claude-fable-5-2`（Anthropic 2026-11-09 发布），不替换 `claude-fable-5-1` 或默认模型：
 
 | 模型 | 官方输入 / 输出（USD / 百万 token） | CoinCoin 倍率 | 实际输入 / 输出 | 缓存读取 / 写入（5m） |
