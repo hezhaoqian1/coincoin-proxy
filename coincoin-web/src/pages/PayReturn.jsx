@@ -4,8 +4,8 @@ import { confirmOrder, confirmOrderFromReturn, getApiKey } from '../api/client'
 import { hasSignedPaymentReturn, resolvePaymentReturnOrder } from './paymentReturnState'
 import './PayReturn.css'
 
-const MAX_ATTEMPTS = 300
-const POLL_INTERVAL = 1000
+const MAX_ATTEMPTS = 100
+const POLL_INTERVAL = 3000
 
 export default function PayReturn() {
     const [status, setStatus] = useState('checking')
@@ -105,7 +105,7 @@ export default function PayReturn() {
                         <div className="result-content">
                             <div className="loading-spinner" style={{ width: 48, height: 48 }}></div>
                             <h2>正在确认支付...</h2>
-                            <p>请稍候，正在向支付平台确认你的付款状态（剩余 {MAX_ATTEMPTS - attempt} 秒）</p>
+                            <p>请稍候，正在向支付平台确认你的付款状态（剩余 {(MAX_ATTEMPTS - attempt) * POLL_INTERVAL / 1000} 秒）</p>
                         </div>
                     )}
                     {status === 'success' && (

@@ -26,6 +26,15 @@ function formatDateTime(value) {
     })
 }
 
+const UNPAID_AFTER_MS = 24 * 60 * 60 * 1000
+
+function orderStatusLabel(order) {
+    if (order.status === 'confirmed') return '已到账'
+    const createdAtMs = new Date(order.created_at).getTime()
+    if (order.status === 'expired' || Date.now() - createdAtMs > UNPAID_AFTER_MS) return '未支付'
+    return '待确认'
+}
+
 function isUsableLegacyPack(pack, nowMs = Date.now()) {
     if (!pack) return false
     const status = String(pack.status || '').trim().toLowerCase()
@@ -227,7 +236,7 @@ export default function Recharge() {
                     'Authorization': `Bearer ${getApiKey()}`,
                     'Content-Type': 'application/json'
                 },
-                body: JSON.stringify({ name: planName, money: planMoney, pay_type: 'alipay', product_id: plan.id })
+                body: JSON.stringify({ money: planMoney, pay_type: 'alipay', product_id: plan.id })
             })
             const res = await raw.json()
             if (!raw.ok) {
@@ -525,7 +534,7 @@ export default function Recharge() {
                                         <span>¥{order.amount_rmb || order.money || '-'}</span>
                                         <span>+${((order.add_balance_cents ?? order.added_cents ?? 0) / 100).toFixed(2)}</span>
                                         <span className={`order-status order-status-${order.status}`}>
-                                            {order.status === 'confirmed' ? '已到账' : '待确认'}
+                                            {orderStatusLabel(order)}
                                         </span>
                                     </div>
                                 </div>

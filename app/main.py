@@ -51,6 +51,7 @@ from .distributed_state import (
     key_cache_invalidation_shared,
     redis_enabled,
 )
+from .epay import GatewayKeyLogFilter
 from .fallback_alerts import shutdown_fallback_alerts
 from .enterprise_reporting import admin_router as enterprise_admin_router, public_router as enterprise_router
 from .model_alias_overrides import get_model_alias_override_db_state, refresh_model_alias_registry_from_db
@@ -76,6 +77,7 @@ logging.basicConfig(
     format='%(asctime)s %(name)s: %(levelname)s: %(message)s',
     datefmt='%Y-%m-%d %H:%M:%S'
 )
+logging.getLogger("httpx").addFilter(GatewayKeyLogFilter())
 
 WEB_DIR = Path(__file__).parent.parent / "static" / "web"
 ADMIN_UI_PATH = Path(__file__).parent / "static" / "admin.html"
@@ -118,6 +120,8 @@ async def _run_migrations(conn):
     migrations = [
         ("coincoin_payment_orders", "trade_no", "VARCHAR(128) NULL"),
         ("coincoin_payment_orders", "pay_url", "VARCHAR(512) NULL"),
+        ("coincoin_payment_orders", "pay_type", "VARCHAR(16) NULL"),
+        ("coincoin_payment_orders", "gateway_pid", "VARCHAR(64) NULL"),
         ("coincoin_payment_orders", "product_id", "VARCHAR(64) DEFAULT ''"),
         ("coincoin_payment_orders", "catalog_version", "VARCHAR(32) NULL"),
         ("coincoin_payment_orders", "purchase_action", "VARCHAR(32) NULL"),

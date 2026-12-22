@@ -310,7 +310,7 @@ class RechargeLog(Base):
 
 
 class PaymentOrder(Base):
-    """支付订单表 — 订单由 proxy 创建（pending），支付确认后变 confirmed"""
+    """支付订单表 — 订单由 proxy 创建（pending），支付确认后变 confirmed，长时间未支付变 expired（之后付款仍可入账）"""
     __tablename__ = "coincoin_payment_orders"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -330,6 +330,9 @@ class PaymentOrder(Base):
     status: Mapped[str] = mapped_column(String(16), default="pending")
     trade_no: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     pay_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    pay_type: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    # Merchant ID the order was created under; only that gateway account can report on it.
+    gateway_pid: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 

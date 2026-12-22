@@ -3785,6 +3785,12 @@ function createApp(fetchImpl) {
         self.assertIn("does not match this order", response.text)
         self.assertEqual(fake_db.commits, 0)
 
+    def _gateway_reports_paid(self, order_no: str, money: str) -> None:
+        paid = epay_module.EpayPaidOrder(order_no, "2026032622080275954", money)
+        patcher = patch.object(payment_module, "fetch_paid_order", AsyncMock(return_value=paid))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     async def test_create_order_builds_direct_epay_submit_url(self) -> None:
         payment_module.settings.epay_api_url = "https://code.nxslq.top/"
         payment_module.settings.epay_pid = "177938431"
@@ -3794,6 +3800,7 @@ function createApp(fetchImpl) {
 
         user = SimpleNamespace(id="u_1")
         fake_db = _FakeDB(execute_results=[_FakeEntityResult(None)])
+        fake_db.scalar = AsyncMock(return_value=0)  # no unpaid orders yet
 
         async def fake_get_db():
             yield fake_db
@@ -3831,7 +3838,7 @@ function createApp(fetchImpl) {
         payload = response.json()
         self.assertTrue(payload["pay_url"].startswith("https://code.nxslq.top/submit.php?"))
         self.assertIn("notify_url=https%3A%2F%2Fbird-alipay.up.railway.app%2Fwebhook%2Fpay-notify", payload["pay_url"])
-        self.assertIn("return_url=https%3A%2F%2Fbird-alipay.up.railway.app%2Fpay%2Freturn%3Forder_no%3D", payload["pay_url"])
+        self.assertIn("return_url=https%3A%2F%2Fbird-alipay.up.railway.app%2Fpay%2Freturn&", payload["pay_url"])
         self.assertIn("sign=", payload["pay_url"])
         self.assertEqual(payload["expected_cents"], 40000)
         self.assertEqual(fake_db.commits, 1)
@@ -3972,6 +3979,7 @@ function createApp(fetchImpl) {
         self.assertEqual(payload[1]["status"], "pending")
 
     async def test_confirm_order_rejects_signed_proof_for_order_without_frozen_credit(self) -> None:
+        self._gateway_reports_paid("CC_test_order", "9.90")
         payment_module.settings.epay_api_url = "https://code.nxslq.top/"
         payment_module.settings.epay_pid = "177938431"
         payment_module.settings.epay_key = "j9J4loEx5Qy"
@@ -4042,6 +4050,7 @@ function createApp(fetchImpl) {
         self.assertEqual(fake_db.commits, 0)
 
     async def test_confirm_return_accepts_signed_proof_without_browser_auth(self) -> None:
+        self._gateway_reports_paid("CC_test_order", "59.90")
         payment_module.settings.epay_api_url = "https://code.nxslq.top/"
         payment_module.settings.epay_pid = "177938431"
         payment_module.settings.epay_key = "j9J4loEx5Qy"
@@ -4146,6 +4155,7 @@ function createApp(fetchImpl) {
         self.assertEqual(response.json()["detail"], "payment proof does not match this order")
 
     async def test_confirm_order_rejects_pending_monthly_product_without_frozen_credit(self) -> None:
+        self._gateway_reports_paid("CC_test_order", "199.00")
         payment_module.settings.epay_api_url = "https://code.nxslq.top/"
         payment_module.settings.epay_pid = "177938431"
         payment_module.settings.epay_key = "j9J4loEx5Qy"
@@ -4223,6 +4233,7 @@ function createApp(fetchImpl) {
         self.assertEqual(fake_db.commits, 0)
 
     async def test_confirm_order_rejects_legacy_stored_pending_balance_quote(self) -> None:
+        self._gateway_reports_paid("CC_test_order", "9.90")
         payment_module.settings.epay_api_url = "https://code.nxslq.top/"
         payment_module.settings.epay_pid = "177938431"
         payment_module.settings.epay_key = "j9J4loEx5Qy"
@@ -4293,6 +4304,7 @@ function createApp(fetchImpl) {
         self.assertEqual(fake_db.commits, 0)
 
     async def test_pay_notify_rejects_order_without_frozen_credit(self) -> None:
+        self._gateway_reports_paid("CC_test_order", "9.90")
         webhook_module.settings.epay_api_url = "https://code.nxslq.top/"
         webhook_module.settings.epay_pid = "177938431"
         webhook_module.settings.epay_key = "j9J4loEx5Qy"
