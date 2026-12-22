@@ -1,19 +1,18 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
 import json
 import logging
 from datetime import datetime
-from pathlib import Path
 import re
 from typing import Any, Iterable
 
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import settings
-from .models import MediaArtifact
+from .models import MediaArtifact, MediaArtifactBlob
 from .security import generate_id
 
 
@@ -21,13 +20,11 @@ logger = logging.getLogger("coincoin.media_store")
 
 _HTTP_PREFIXES = ("http://", "https://")
 _DATA_IMAGE_RE = re.compile(r"^data:(image/[a-z0-9.+-]+);base64,(.+)$", re.IGNORECASE | re.DOTALL)
-_IMAGE_MIME_EXTENSIONS = {
-    "image/jpeg": "jpg",
-    "image/jpg": "jpg",
-    "image/png": "png",
-    "image/webp": "webp",
-    "image/gif": "gif",
-}
+_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"})
+# Images of one request that are recorded, counted separately for URLs and inline data.
+_MAX_IMAGES_PER_REQUEST = 16
+# Its images are already stored in the job row, see `job_result_image`.
+IMAGE_JOB_SOURCE = "image_job"
 
 
 def _http_url(value: Any) -> str:
@@ -37,19 +34,6 @@ def _http_url(value: Any) -> str:
         return ""
     cleaned = value.strip()
     return cleaned if cleaned.startswith(_HTTP_PREFIXES) else ""
-
-
-def _media_artifact_storage_root() -> Path:
-    root = Path(settings.media_artifact_storage_dir).expanduser()
-    root.mkdir(parents=True, exist_ok=True)
-    return root
-
-
-def media_artifact_storage_path(storage_name: str) -> Path | None:
-    name = Path(str(storage_name or "")).name
-    if not name or name != str(storage_name or ""):
-        return None
-    return _media_artifact_storage_root() / name
 
 
 def _image_candidates(payload: dict[str, Any]) -> list[Any]:
@@ -105,6 +89,32 @@ def _extract_inline_images(payload: dict[str, Any] | None) -> list[dict[str, str
         if isinstance(value, str) and value.strip():
             images.append({"b64": value.strip(), "mime_type": mime_type.lower(), "source": source})
     return images
+
+
+def _decode_image(value: str) -> bytes | None:
+    try:
+        return base64.b64decode("".join(value.split()), validate=True) or None
+    except (binascii.Error, ValueError):
+        return None
+
+
+def job_result_image(result_payload_json: str | None, index: int) -> bytes | None:
+    """Return the image an async job's artifact points at.
+
+    `index` is the one `record_media_artifacts` put in the artifact's metadata:
+    URL images are numbered first, then inline ones.
+    """
+    try:
+        payload = json.loads(result_payload_json or "")
+    except ValueError:
+        return None
+    images = _extract_inline_images(payload)
+    if not images:
+        return None
+    position = index - len(_extract_image_urls(payload)[:_MAX_IMAGES_PER_REQUEST])
+    if not 0 <= position < len(images):
+        return None
+    return _decode_image(images[position]["b64"])
 
 
 def _extract_video_url(payload: dict[str, Any]) -> str:
@@ -170,7 +180,7 @@ async def record_media_artifacts(
     route_reason = str(route_reason or "")[:128]
 
     created = 0
-    for index, url in enumerate(media_urls[:16]):
+    for index, url in enumerate(media_urls[:_MAX_IMAGES_PER_REQUEST]):
         db.add(
             MediaArtifact(
                 id=generate_id("ma_"),
@@ -193,21 +203,17 @@ async def record_media_artifacts(
             )
         )
         created += 1
-    for index, image in enumerate(inline_images[:16], start=created):
+    for index, image in enumerate(inline_images[:_MAX_IMAGES_PER_REQUEST], start=created):
         artifact_id = generate_id("ma_")
-        mime_type = image["mime_type"] if image["mime_type"] in _IMAGE_MIME_EXTENSIONS else "image/png"
-        extension = _IMAGE_MIME_EXTENSIONS.get(mime_type, "png")
-        storage_name = f"{artifact_id}.{extension}"
-        storage_path = media_artifact_storage_path(storage_name)
-        if storage_path is None:
-            continue
-        try:
-            normalized_b64 = re.sub(r"\s+", "", image["b64"])
-            content = base64.b64decode(normalized_b64, validate=True)
-        except (binascii.Error, ValueError):
+        mime_type = image["mime_type"] if image["mime_type"] in _IMAGE_MIME_TYPES else "image/png"
+        if _decode_image(image["b64"]) is None:
             logger.warning("skip invalid inline image artifact payload source_id=%s index=%s", source_id, index)
             continue
-        await asyncio.to_thread(storage_path.write_bytes, content)
+        if source_type != IMAGE_JOB_SOURCE:
+            # MySQL decodes the image: escaping raw bytes in the driver blocks the
+            # event loop for about 100 ms per image, base64 text for about 3 ms.
+            content = func.from_base64(image["b64"])
+            db.add(MediaArtifactBlob(artifact_id=artifact_id, user_id=user_id, content=content))
         db.add(
             MediaArtifact(
                 id=artifact_id,
@@ -229,7 +235,6 @@ async def record_media_artifacts(
                     {
                         "index": index,
                         "source": image.get("source") or "b64_json",
-                        "storage_name": storage_name,
                         "content_type": mime_type,
                     },
                     separators=(",", ":"),
@@ -241,12 +246,33 @@ async def record_media_artifacts(
     return created
 
 
+async def _delete_old_blobs(db: AsyncSession, user_id: str) -> None:
+    """Keep only the user's newest images, so API traffic cannot fill the database disk."""
+    keep = settings.media_artifact_keep_per_user
+    if keep <= 0:
+        return
+    old_ids = (
+        await db.execute(
+            select(MediaArtifactBlob.artifact_id)
+            .where(MediaArtifactBlob.user_id == user_id)
+            .order_by(MediaArtifactBlob.created_at.desc(), MediaArtifactBlob.artifact_id.desc())
+            .offset(keep)
+            .limit(100)
+        )
+    ).scalars().all()
+    if old_ids:
+        await db.execute(delete(MediaArtifactBlob).where(MediaArtifactBlob.artifact_id.in_(old_ids)))
+        await db.commit()
+
+
 async def record_media_artifacts_best_effort(db: AsyncSession, **kwargs: Any) -> int:
     should_commit = bool(kwargs.pop("commit", False))
     try:
         created = await record_media_artifacts(db, **kwargs)
         if created and should_commit:
             await db.commit()
+            if kwargs["media_type"] == "image" and kwargs.get("source_type") != IMAGE_JOB_SOURCE:
+                await _delete_old_blobs(db, kwargs["user_id"])
         return created
     except Exception:
         if should_commit:
