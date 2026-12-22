@@ -114,6 +114,28 @@ class MediaStoreAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata["content_type"], "image/png")
         self.assertEqual(artifact.cost_cents, 110)
 
+    async def test_long_request_ids_fit_their_columns(self) -> None:
+        session = _FakeSession()
+        ids = ", ".join(f"req_{index}_{'x' * 60}" for index in range(4))
+        await record_media_artifacts(
+            session,
+            user_id="u_test",
+            api_key_id="k_test",
+            media_type="image",
+            endpoint="images/edits",
+            model="gpt-image-2",
+            provider_model="gpt-image-2",
+            payload={"data": [{"url": "https://cdn.example/a.png"}]},
+            source_type="request",
+            source_id=ids,
+            upstream_request_id=ids,
+            route_reason="r" * 300,
+        )
+        artifact = session.items[0]
+        for column in ("source_id", "upstream_request_id", "route_reason"):
+            limit = MediaArtifact.__table__.c[column].type.length
+            self.assertLessEqual(len(getattr(artifact, column)), limit, column)
+
 
 if __name__ == "__main__":
     unittest.main()

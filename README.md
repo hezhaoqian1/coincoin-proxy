@@ -95,6 +95,7 @@ See [`docs/usage-quota-infra.md`](./docs/usage-quota-infra.md).
 - **Chat Completions compatibility**: `/v1/chat/completions` with streaming, tools, function calling, and OpenAI-shaped responses.
 - **Embeddings**: `/v1/embeddings` with the public `text-embedding-3-small` alias.
 - **Image generation and editing**: `/v1/images/generations`, `/v1/images/edits`, and async `/v1/image-jobs/generations`. `gpt-image-2` remains the default; `gpt-image-2.5` is available as an explicit alias and defaults to **$0.80 per output image** through its independent upstream per-image setting.
+- **Images inside GPT conversations**: GPT text models on `/v1/responses` accept the `image_generation` tool; pictures are made through the image channels and billed per image. See the [image channel runbook](./docs/operations/image-channels-runbook.md).
 - **Slow image connection protection**: synchronous image JSON responses emit JSON-safe whitespace heartbeats so idle network intermediaries can keep the connection open while the upstream finishes.
 - **Usage accounting**: input/output token units, image units, job costs, balance, and request history.
 - **Provider channels**: admin-managed OpenAI-compatible upstream URLs and keys.
@@ -231,9 +232,9 @@ curl http://127.0.0.1:8000/v1/images/edits \
 For image requests, `size` is a target. Common OpenAI-compatible values are
 `1024x1024`, `1536x1024`, `1024x1536`, and `auto` when the selected upstream
 supports them. `1K`, `2K`, and `4K` are not universal compatibility values, and
-the final file dimensions are determined by the upstream. Responses may contain
-either `b64_json` or a temporary `url`; URL downloads should follow redirects,
-for example with `curl -L`.
+the the final file dimensions are determined by the upstream. GPT image models
+return `b64_json`, or possibly a temporary `url` with `response_format=url`; URL
+downloads should follow redirects, for example with `curl -L`.
 
 ### Async Image Generation
 

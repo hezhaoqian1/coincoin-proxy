@@ -101,6 +101,12 @@ class Settings(BaseSettings):
     image_job_max_total_bytes: int = 50 * 1024 * 1024
     image_edit_sync_gateway_timeout_seconds: int = 60
     image_nonstream_keepalive_interval_seconds: int = 15
+    # Images of one `n > 1` request generated at the same time.
+    image_fanout_concurrency: int = 4
+    # Run the hosted `image_generation` tool for GPT text models on /responses.
+    responses_image_tool_enabled: bool = True
+    # Async image jobs each worker processes at the same time.
+    image_job_concurrency: int = 3
     admin_upload_dir: str = "/tmp/coincoin-admin-uploads"
 
     # Database — prefer database_url (Railway ${{MySQL.MYSQL_URL}});

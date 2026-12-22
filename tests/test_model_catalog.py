@@ -589,6 +589,31 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(resolved.public_model.cache_creation_multiplier, 1.25)
         self.assertEqual(resolved.public_model.effective_cache_creation_input_per_million, 250.0)
 
+    def test_image_variants_require_routes_and_preserve_image_billing(self) -> None:
+        from app.channel_router import ChannelRouter
+        from app.usage_buffer import calculate_image_cost_cents
+
+        settings.model_catalog_json = ""
+        registry._initialized = False
+        registry.init_from_settings()
+
+        # An unavailable variant must not silently use the legacy image backend.
+        with patch("app.router.channel_router", ChannelRouter()):
+            for model_id in (
+                "gpt-image-2.5-flare",
+                "gpt-image-2.5-sunburst",
+                "gpt-image-medium",
+            ):
+                with self.subTest(model=model_id):
+                    model = registry.get_public_model(model_id)
+                    self.assertIsNotNone(model)
+                    self.assertEqual(model.provider_model, model_id)
+                    self.assertEqual(model.price_per_image_cents, 79.5)
+                    self.assertEqual(calculate_image_cost_cents(2, model.price_per_image_cents), 159)
+                    for endpoint in ("images/generations", "images/edits"):
+                        with self.assertRaises(ModelCapabilityError):
+                            registry.resolve_public_model(model_id, endpoint)
+
     def test_checked_in_gpt_6_sol_and_luna_use_exact_models_and_retail_pricing(self) -> None:
         settings.model_catalog_json = ""
         registry._initialized = False

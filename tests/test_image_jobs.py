@@ -780,6 +780,36 @@ class ImageJobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.media_artifacts[1].url, "https://cdn.example/image-2.png")
         self.assertTrue(self.store.media_artifacts[2].url.startswith("/v1/media-artifacts/"))
 
+    async def test_interrupted_jobs_are_requeued_once_and_then_failed(self) -> None:
+        statements = []
+
+        class Session(_FakeDBSession):
+            async def execute(self, statement):
+                statements.append(statement.compile())
+                return SimpleNamespace(rowcount=0)
+
+        class Factory(_FakeSessionFactory):
+            def __call__(self):
+                context = super().__call__()
+                context._session = Session(self.store)
+                return context
+
+        with patch.object(image_jobs_module, "SessionLocal", Factory(self.store)):
+            await image_jobs_module.recover_interrupted_image_jobs()
+
+        requeue, fail = statements
+        self.assertEqual(requeue.params["status"], image_jobs_module.JOB_STATUS_QUEUED)
+        self.assertIn("attempt_count <", str(requeue))
+        self.assertIn("created_at >=", str(requeue))
+        self.assertEqual(fail.params["status"], image_jobs_module.JOB_STATUS_FAILED)
+        self.assertEqual(fail.params["error_code"], "image_job_interrupted")
+        self.assertNotIn("attempt_count", str(fail))
+        for statement in statements:
+            self.assertEqual(statement.params["status_1"], image_jobs_module.JOB_STATUS_RUNNING)
+            age = (datetime.utcnow() - statement.params["updated_at_1"]).total_seconds()
+            self.assertAlmostEqual(age, image_jobs_module.JOB_STALE_SECONDS, delta=5)
+        self.assertGreater(image_jobs_module.JOB_STALE_SECONDS, 3 * image_jobs_module.JOB_HEARTBEAT_SECONDS)
+
     async def test_process_image_generation_job_uses_stored_channel_snapshot(self) -> None:
         channel_router.set_snapshot(
             [

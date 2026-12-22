@@ -32,6 +32,7 @@ from .prompt_cache import (
     build_claude_code_prompt_cache_key,
 )
 from .fallback_alerts import report_upstream_balance_error
+from .responses_stream_only import post_responses_json
 from .proxy import (
     _build_upstream_headers, _ensure_content_text, _sanitize_encrypted_ids,
     _build_openai_responses_upstream_url,
@@ -2396,7 +2397,7 @@ async def chat_completions(request: Request, db: AsyncSession = Depends(get_db))
         req_url = _build_openai_responses_upstream_url(cfg.upstream_url)
         req_headers = _build_upstream_headers(cfg)
         t0 = time.monotonic()
-        r = await client.post(req_url, json=send_payload, headers=req_headers)
+        r = await post_responses_json(client, req_url, send_payload, req_headers, channel_id=cfg.channel_id)
         dur = int((time.monotonic() - t0) * 1000)
         return r, dur
 

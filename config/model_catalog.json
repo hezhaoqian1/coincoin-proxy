@@ -1208,6 +1208,63 @@
       }
     },
     {
+      "id": "gpt-image-2.5-flare",
+      "owned_by": "openai",
+      "provider_name": "OpenAI",
+      "provider_model": "gpt-image-2.5-flare",
+      "capabilities": ["images/generations", "images/edits"],
+      "routing_mode": "route_only",
+      "delivery_lane": "route_only",
+      "upstream_model": "gpt-image-2.5-flare",
+      "auth_style": "bearer",
+      "price_per_image_cents": 79.5,
+      "billable_sku": "openai-image-2.5-flare",
+      "metadata": {
+        "tier": "preview",
+        "display_name": "GPT Image 2.5 Flare",
+        "upstream_billing_mode": "per_image",
+        "retail_price_basis": "Matches CoinCoin gpt-image-2 retail price on 2026-10-21"
+      }
+    },
+    {
+      "id": "gpt-image-2.5-sunburst",
+      "owned_by": "openai",
+      "provider_name": "OpenAI",
+      "provider_model": "gpt-image-2.5-sunburst",
+      "capabilities": ["images/generations", "images/edits"],
+      "routing_mode": "route_only",
+      "delivery_lane": "route_only",
+      "upstream_model": "gpt-image-2.5-sunburst",
+      "auth_style": "bearer",
+      "price_per_image_cents": 79.5,
+      "billable_sku": "openai-image-2.5-sunburst",
+      "metadata": {
+        "tier": "preview",
+        "display_name": "GPT Image 2.5 Sunburst",
+        "upstream_billing_mode": "per_image",
+        "retail_price_basis": "Matches CoinCoin gpt-image-2 retail price on 2026-10-21"
+      }
+    },
+    {
+      "id": "gpt-image-medium",
+      "owned_by": "openai",
+      "provider_name": "OpenAI",
+      "provider_model": "gpt-image-medium",
+      "capabilities": ["images/generations", "images/edits"],
+      "routing_mode": "route_only",
+      "delivery_lane": "route_only",
+      "upstream_model": "gpt-image-medium",
+      "auth_style": "bearer",
+      "price_per_image_cents": 79.5,
+      "billable_sku": "openai-image-medium",
+      "metadata": {
+        "tier": "preview",
+        "display_name": "GPT Image Medium",
+        "upstream_billing_mode": "per_image",
+        "retail_price_basis": "Matches CoinCoin gpt-image-2 retail price on 2026-10-21"
+      }
+    },
+    {
       "id": "seedance-v2-720p",
       "enabled": "${COINCOIN_PUBLIC_SEEDANCE_ENABLED:-true}",
       "owned_by": "bytedance",

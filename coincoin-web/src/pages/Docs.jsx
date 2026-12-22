@@ -863,7 +863,8 @@ function ApiReference({ primaryTextModel, primaryImageModel, primaryVideoModel }
             <div className="doc-callout">
                 <strong>尺寸和结果格式</strong>
                 <p><code>size</code> 是目标尺寸。常用兼容值是 <code>1024x1024</code>、<code>1536x1024</code>、<code>1024x1536</code> 或 <code>auto</code>；<code>1K</code>、<code>2K</code>、<code>4K</code> 不是通用 OpenAI-compatible 值，最终像素以上游实际文件为准。</p>
-                <p>结果可能是 <code>b64_json</code> 或临时 <code>url</code>。下载 URL 时应跟随跳转，例如使用 <code>curl -L</code>。</p>
+                <p>GPT 图片模型默认返回 <code>b64_json</code>；传 <code>response_format: "url"</code> 时可能返回临时 <code>url</code>。下载 URL 时应跟随跳转，例如使用 <code>curl -L</code>。</p>
+                <p>传 <code>stream: true</code> 时以 SSE 返回 <code>image_generation.completed</code>（编辑为 <code>image_edit.completed</code>），没有中间预览图。</p>
             </div>
 
             <h3>Images: 异步生成</h3>
@@ -898,6 +899,18 @@ function ApiReference({ primaryTextModel, primaryImageModel, primaryVideoModel }
             </div>
             <pre className="code-block">{`curl ${SITE}/v1/image-jobs/job_xxxxx \\
   -H "Authorization: Bearer sk_cc_xxxxx"`}</pre>
+
+            <h3>在 GPT 对话里生图</h3>
+            <div className="endpoint-block">
+                <span className="method post">POST</span>
+                <code>/v1/responses</code>
+            </div>
+            <pre className="code-block">{`{
+  "model": "${textModelId}",
+  "input": "画一张玻璃城市里的金币吉祥物",
+  "tools": [{ "type": "image_generation" }]
+}`}</pre>
+            <p>GPT 文本模型带上 <code>image_generation</code> 工具后，会自行决定是否生图或修改对话里的图片。图片在 <code>output</code> 的 <code>image_generation_call</code> 项里，<code>result</code> 是 base64；默认使用 <code>gpt-image-2</code>，图片按张另计费。</p>
 
             <h3>Videos: Seedance 生成</h3>
             <div className="endpoint-block">
@@ -946,8 +959,7 @@ function ApiReference({ primaryTextModel, primaryImageModel, primaryVideoModel }
 
             <ul className="doc-list">
                 <li><code>gpt-image-2</code> 单图图生图走同步 <code>/v1/images/edits</code>。</li>
-                <li>图片模型当前输出候选数只支持 <code>n=1</code>。</li>
-                <li>当前图片编辑不支持 <code>mask</code> 上传；如果传了掩码，会返回 <code>mask_not_supported</code>。</li>
+                <li>GPT 图片模型支持 <code>n</code> 大于 1，多张图同时生成；部分失败时返回成功的图片，只按实际张数计费。Gemini 图片模型只支持 <code>n=1</code>，也不支持 <code>mask</code>。</li>
                 <li>如果平台侧图片运行时暂不可用，图片请求会返回配置错误，而不是偷偷回退到别的模型。</li>
                 <li>视频生成是异步任务；创建成功后会先扣费，失败任务会按本地记录退款一次。</li>
                 <li>视频参考图请使用可直接访问的 <code>200 image/*</code> 直链，避免跳转、防盗链或需要登录的地址。</li>
@@ -962,8 +974,8 @@ function ApiReference({ primaryTextModel, primaryImageModel, primaryVideoModel }
                     </thead>
                     <tbody>
                         <tr><td>400</td><td>模型或参数错误</td><td>例如模型不存在、模型不支持该端点</td></tr>
-                        <tr><td>400</td><td><code>image_candidate_count_not_supported</code></td><td>图片模型当前只支持 <code>n=1</code></td></tr>
-                        <tr><td>400</td><td><code>mask_not_supported</code></td><td>当前图片编辑不支持 <code>mask</code> 上传</td></tr>
+                        <tr><td>400</td><td><code>image_candidate_count_not_supported</code></td><td>Gemini 图片模型只支持 <code>n=1</code></td></tr>
+                        <tr><td>400</td><td><code>mask_not_supported</code></td><td>Gemini 图片编辑不支持 <code>mask</code> 上传</td></tr>
                         <tr><td>400</td><td><code>missing_reference_media</code></td><td>Seedance 视频请求缺少图片、首帧、首尾帧或多模态参考</td></tr>
                         <tr><td>400</td><td><code>video_reference_requires_video_model</code></td><td>视频/音频参考只能使用带 <code>-video</code> 后缀的 Seedance 模型</td></tr>
                         <tr><td>401</td><td>认证失败</td><td>API Key 缺失或无效</td></tr>

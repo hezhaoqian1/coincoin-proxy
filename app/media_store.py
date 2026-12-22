@@ -164,6 +164,11 @@ async def record_media_artifacts(
     if not media_urls and not inline_images:
         return 0
 
+    # One request can carry several upstream ids; the columns hold 128 characters.
+    source_id = str(source_id or "")[:128]
+    upstream_request_id = str(upstream_request_id or "")[:128]
+    route_reason = str(route_reason or "")[:128]
+
     created = 0
     for index, url in enumerate(media_urls[:16]):
         db.add(

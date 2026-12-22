@@ -17,6 +17,7 @@ from .auth import router as auth_router
 from .channel_monitoring import provider_channel_monitor_loop
 from .image_jobs import (
     image_job_loop,
+    image_job_recovery_loop,
     openai_router as image_jobs_openai_router,
     router as image_jobs_router,
 )
@@ -1107,9 +1108,13 @@ async def lifespan(app: FastAPI):
     pricing_override_task = asyncio.create_task(
         model_pricing_override_refresh_loop(settings.model_alias_overrides_refresh_interval)
     )
-    image_job_task = None
+    image_job_tasks = []
     if settings.image_jobs_enabled:
-        image_job_task = asyncio.create_task(image_job_loop(settings.image_job_poll_interval))
+        image_job_tasks = [
+            asyncio.create_task(image_job_loop(settings.image_job_poll_interval))
+            for _ in range(max(1, settings.image_job_concurrency))
+        ]
+        image_job_tasks.append(asyncio.create_task(image_job_recovery_loop()))
     # Cross-worker shared state (only when Redis is configured).
     shared_state_tasks = []
     if channel_state_shared():
@@ -1132,8 +1137,8 @@ async def lifespan(app: FastAPI):
         provider_channel_monitor_task.cancel()
         alias_override_task.cancel()
         pricing_override_task.cancel()
-        if image_job_task is not None:
-            image_job_task.cancel()
+        for task in image_job_tasks:
+            task.cancel()
         for task in shared_state_tasks:
             task.cancel()
         await flush_once()

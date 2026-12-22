@@ -164,6 +164,12 @@ COINCOIN_IMAGE_JOB_SYNC_INPUT_LIMIT=2
 COINCOIN_IMAGE_JOB_ASYNC_MAX_INPUTS=8
 COINCOIN_IMAGE_JOB_MAX_TOTAL_BYTES=52428800
 
+# 每个进程同时处理的图片任务数；一次请求多张图时的并发数
+COINCOIN_IMAGE_JOB_CONCURRENCY=3
+COINCOIN_IMAGE_FANOUT_CONCURRENCY=4
+# GPT 文本模型在 /v1/responses 里使用 image_generation 工具
+COINCOIN_RESPONSES_IMAGE_TOOL_ENABLED=true
+
 # 同步图片 JSON 保活；每 15 秒发送 JSON 合法空白，0 表示关闭
 COINCOIN_IMAGE_NONSTREAM_KEEPALIVE_INTERVAL_SECONDS=15
 
@@ -462,7 +468,8 @@ Claude Code-only 上游和普通 OpenAI-compatible 上游不完全一样：真�
 - 普通文生图：使用同步 `/v1/images/generations`
 - 客户端或网络链路有总超时：使用异步 `/v1/image-jobs/generations`
 - 单张参考图：使用同步 `/v1/images/edits`
-- 返回项可能包含 `b64_json` 或临时 `url`；下载 URL 时要跟随跳转，例如使用 `curl -L`
+- 在 GPT 对话里生图：`/v1/responses` 带 `{"type": "image_generation"}` 工具，图片按张另计费
+- GPT 图片默认返回 `b64_json`；传 `response_format=url` 时可能返回临时 `url`，下载时要跟随跳转，例如使用 `curl -L`
 
 可直接运行的 macOS/Linux 和 Windows PowerShell 脚本见
 [CoinCoin 图片接口 / 图生图教程](https://coincoin.ai/guides/images)。
@@ -489,8 +496,10 @@ curl https://<coincoin-domain>/v1/images/edits \
 
 - 支持 `multipart/form-data` 上传图片
 - 当前教程只展示单张输入图的同步 `/v1/images/edits` 工作流
-- `n` 当前只支持 `1`
-- 当前不支持 `mask` 上传；若传入 `mask`，会返回 `mask_not_supported`
+- 也支持 JSON：`images[].image_url` 和 `mask.image_url`，可以是公网 URL 或 `data:image/...;base64,`
+- GPT 图片模型支持 `n` 大于 1，部分失败时返回成功的图片并按实际张数计费；Gemini 图片模型只支持 `n=1`，不支持 `mask`
+
+渠道切换规则、参数和排障步骤见 [图片通道运维手册](./docs/operations/image-channels-runbook.md)。
 
 ### 异步文生图示例
 
