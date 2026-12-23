@@ -33,8 +33,8 @@ from .proxy import (
     filter_headers,
     get_http_client,
     get_stream_client,
+    _abandon_stream,
     _channel_usage_kwargs,
-    _discard_stream_send,
     _first_output_timeout_seconds,
     _is_local_pool_timeout,
     _wait_for_stream_send,
@@ -623,6 +623,11 @@ def _anthropic_temporary_error(request_id: str, *, status_code: int = 502) -> JS
 
 CONTEXT_WINDOW_EXCEEDED_REASON = "context_window_exceeded"
 FIRST_OUTPUT_TIMEOUT_REASON = "upstream_first_output_timeout"
+
+
+def _preflight_line_iter(preflight_result: Any) -> Any:
+    """The upstream line iterator a finished stream preflight hands back."""
+    return preflight_result[4]
 
 
 def _anthropic_reasoning_effort(payload: Dict[str, Any]) -> str:
@@ -1588,7 +1593,11 @@ async def anthropic_messages(request: Request, db: AsyncSession = Depends(get_db
                     if upstream is None:
                         fallback_cfg = _select_fallback(used_cfg, FIRST_OUTPUT_TIMEOUT_REASON)
                         if fallback_cfg is not None:
-                            await _discard_stream_send(send_task)
+                            await _abandon_stream(
+                                send_task=send_task,
+                                channel_id=getattr(used_cfg, "channel_id", ""),
+                                reason=FIRST_OUTPUT_TIMEOUT_REASON,
+                            )
                             await _record_first_output_timeout(used_cfg)
                             first_output_switched = True
                             used_cfg = fallback_cfg
@@ -1597,7 +1606,11 @@ async def anthropic_messages(request: Request, db: AsyncSession = Depends(get_db
                 if upstream is None:
                     upstream = await send_task
             except asyncio.CancelledError:
-                await _discard_stream_send(send_task)
+                await _abandon_stream(
+                    send_task=send_task,
+                    channel_id=getattr(used_cfg, "channel_id", ""),
+                    reason="request_cancelled",
+                )
                 raise
             except (httpx.TimeoutException, httpx.RequestError) as exc:
                 if _is_local_pool_timeout(exc):
@@ -1685,15 +1698,24 @@ async def anthropic_messages(request: Request, db: AsyncSession = Depends(get_db
                         timeout=max(0.0, first_output_deadline - time.monotonic()),
                     )
                 except asyncio.CancelledError:
-                    preflight_task.cancel()
-                    await upstream.aclose()
+                    await _abandon_stream(
+                        upstream=upstream,
+                        pending=preflight_task,
+                        rest_from_pending=_preflight_line_iter,
+                        channel_id=getattr(used_cfg, "channel_id", ""),
+                        reason="request_cancelled",
+                    )
                     raise
                 if not done:
                     fallback_cfg = _select_fallback(used_cfg, FIRST_OUTPUT_TIMEOUT_REASON)
                     if fallback_cfg is not None:
-                        preflight_task.cancel()
-                        await asyncio.wait({preflight_task})
-                        await upstream.aclose()
+                        await _abandon_stream(
+                            upstream=upstream,
+                            pending=preflight_task,
+                            rest_from_pending=_preflight_line_iter,
+                            channel_id=getattr(used_cfg, "channel_id", ""),
+                            reason=FIRST_OUTPUT_TIMEOUT_REASON,
+                        )
                         await _record_first_output_timeout(used_cfg, upstream_request_id)
                         first_output_switched = True
                         used_cfg = fallback_cfg

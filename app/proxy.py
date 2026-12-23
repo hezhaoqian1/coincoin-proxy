@@ -1290,6 +1290,11 @@ class _UpstreamChunkReader:
             self._pending.cancel()
             self._pending = None
 
+    def detach(self) -> Tuple[Any, Optional[asyncio.Future]]:
+        """Give up the body iterator and the read in flight, without cancelling it."""
+        pending, self._pending = self._pending, None
+        return self._chunks, pending
+
 
 class _ResponsesStreamPrefetch:
     def __init__(self) -> None:
@@ -1461,11 +1466,133 @@ async def _wait_for_stream_send(task: asyncio.Future, timeout: float) -> Optiona
     return task.result() if done else None
 
 
-async def _discard_stream_send(task: asyncio.Future) -> None:
-    task.cancel()
-    await asyncio.wait({task})
-    if not task.cancelled() and task.exception() is None:
-        await task.result().aclose()
+class _AbandonedStream:
+    """An upstream stream nobody is waiting for any more.
+
+    `send_task` is a request whose headers have not arrived, `pending` a read
+    in flight on `upstream` and `rest` what is left to iterate after it.
+    `rest_from_pending` picks that iterator out of the result of `pending`.
+    """
+
+    def __init__(
+        self,
+        *,
+        send_task: Optional[asyncio.Future] = None,
+        upstream: Optional[httpx.Response] = None,
+        pending: Optional[asyncio.Future] = None,
+        rest: Any = None,
+        rest_from_pending: Optional[Callable[[Any], Any]] = None,
+    ) -> None:
+        self.send_task = send_task
+        self.upstream = upstream
+        self.pending = pending
+        self.rest = rest
+        self.rest_from_pending = rest_from_pending
+        self.bytes_read = 0
+
+    def _count(self, chunk: Any) -> None:
+        if isinstance(chunk, (bytes, str)):
+            self.bytes_read += len(chunk)
+
+    async def read_to_end(self) -> None:
+        if self.upstream is None and self.send_task is not None:
+            self.upstream = await self.send_task
+        rest = self.rest
+        if self.pending is not None:
+            try:
+                result = await self.pending
+            except StopAsyncIteration:
+                return
+            if self.rest_from_pending is not None:
+                rest = self.rest_from_pending(result)
+            else:
+                self._count(result)
+        elif rest is None and self.upstream is not None:
+            rest = self.upstream.aiter_raw()
+        if rest is None:
+            return
+        async for chunk in rest:
+            self._count(chunk)
+
+    async def close(self) -> None:
+        """Cut the stream now: cancel what is in flight and close the response."""
+        tasks = [task for task in (self.pending, self.send_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
+        upstream = self.upstream
+        send_task = self.send_task
+        if upstream is None and send_task is not None and not send_task.cancelled() and send_task.exception() is None:
+            upstream = send_task.result()
+        if upstream is not None:
+            await upstream.aclose()
+
+
+_abandoned_stream_drains: "set[asyncio.Future]" = set()
+
+
+async def _run_abandoned_stream_drain(stream: _AbandonedStream, *, limit: float, channel_id: str, reason: str) -> None:
+    started = time.monotonic()
+    outcome = "finished"
+    try:
+        await asyncio.wait_for(stream.read_to_end(), timeout=limit)
+    except asyncio.TimeoutError:
+        outcome = "timed_out"
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    except Exception as exc:
+        outcome = f"failed:{type(exc).__name__}"
+    finally:
+        try:
+            await stream.close()
+        except Exception:
+            pass
+        logger.info(
+            "abandoned upstream stream channel=%s reason=%s drain=%s bytes=%d seconds=%.1f",
+            channel_id, reason, outcome, stream.bytes_read, time.monotonic() - started,
+        )
+
+
+async def _abandon_stream(
+    *,
+    send_task: Optional[asyncio.Future] = None,
+    upstream: Optional[httpx.Response] = None,
+    pending: Optional[asyncio.Future] = None,
+    rest: Any = None,
+    rest_from_pending: Optional[Callable[[Any], Any]] = None,
+    channel_id: str = "",
+    reason: str = "",
+) -> None:
+    """Stop waiting for an upstream stream without cutting it.
+
+    The request has already cost the upstream its input, and relays that see
+    the caller leave before the usage arrives commonly bill the whole input
+    at the uncached price. So the stream is read to its end in the background
+    and thrown away; the upstream then bills what it really used. Returns at
+    once. With draining off, or too many drains already running, the stream
+    is cut right here as before.
+    """
+    stream = _AbandonedStream(
+        send_task=send_task,
+        upstream=upstream,
+        pending=pending,
+        rest=rest,
+        rest_from_pending=rest_from_pending,
+    )
+    limit = float(settings.abandoned_stream_drain_seconds or 0)
+    if limit <= 0 or len(_abandoned_stream_drains) >= int(settings.abandoned_stream_drain_max or 0):
+        if limit > 0:
+            logger.warning("abandoned upstream stream channel=%s reason=%s cut: %d drains already running",
+                           channel_id, reason, len(_abandoned_stream_drains))
+        await stream.close()
+        return
+    task = asyncio.ensure_future(
+        _run_abandoned_stream_drain(stream, limit=limit, channel_id=channel_id, reason=reason)
+    )
+    _abandoned_stream_drains.add(task)
+    task.add_done_callback(_abandoned_stream_drains.discard)
 
 
 _first_output_timeout_overrides_cache: Tuple[str, Dict[str, float]] = ("", {})
@@ -3886,8 +4013,13 @@ async def _proxy_responses_payload(
                 upstream = None
                 if first_output_deadline is not None:
                     upstream = await _wait_for_stream_send(send_task, first_output_deadline - time.monotonic())
-                    if upstream is None and _leave_slow_channel(used_cfg):
-                        await _discard_stream_send(send_task)
+                    slow_cfg = used_cfg
+                    if upstream is None and _leave_slow_channel(slow_cfg):
+                        await _abandon_stream(
+                            send_task=send_task,
+                            channel_id=getattr(slow_cfg, "channel_id", ""),
+                            reason="upstream_first_output_timeout",
+                        )
                         continue
                 if upstream is None:
                     upstream = await send_task
@@ -3997,15 +4129,22 @@ async def _proxy_responses_payload(
             if status_code >= 400 or (failover_window <= 0 and first_output_deadline is None):
                 prefetch = _ResponsesStreamPrefetch()
                 break
+            slow_cfg = used_cfg
             prefetch = await _hold_stream_for_first_output(
                 reader,
                 window_seconds=failover_window,
                 first_output_deadline=first_output_deadline,
-                leave_slow_channel=lambda: _leave_slow_channel(used_cfg),
+                leave_slow_channel=lambda: _leave_slow_channel(slow_cfg),
             )
             if prefetch is None:
-                reader.cancel()
-                await upstream.aclose()
+                chunks, pending_read = reader.detach()
+                await _abandon_stream(
+                    upstream=upstream,
+                    pending=pending_read,
+                    rest=chunks,
+                    channel_id=getattr(slow_cfg, "channel_id", ""),
+                    reason="upstream_first_output_timeout",
+                )
                 continue
             if prefetch.timed_out or not prefetch.failure_code:
                 break
