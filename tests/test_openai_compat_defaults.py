@@ -135,6 +135,7 @@ class _FakeSseResponse:
         self.status_code = 200
         self.headers = {"content-type": "text/event-stream"}
         self.closed = False
+        self.read_to_end = False
 
     async def aiter_bytes(self):
         for index, event in enumerate(self._events):
@@ -142,8 +143,13 @@ class _FakeSseResponse:
                 await asyncio.sleep(self._delays[index])
             data = event if isinstance(event, str) else json.dumps(event)
             yield f"data: {data}\n\n".encode("utf-8")
+        self.read_to_end = True
         if self._error is not None:
             raise self._error
+
+    async def aiter_raw(self):
+        async for chunk in self.aiter_bytes():
+            yield chunk
 
     async def aread(self) -> bytes:
         return b""
@@ -2704,6 +2710,11 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def _wait_for_abandoned_streams(self) -> None:
+        drains = list(proxy_module._abandoned_stream_drains)
+        if drains:
+            await asyncio.wait(drains, timeout=5)
+
     def _set_first_output_timeouts(self, timeouts: dict) -> None:
         original = settings.upstream_first_output_timeouts
         settings.upstream_first_output_timeouts = json.dumps(timeouts)
@@ -2936,18 +2947,25 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
     async def test_responses_stream_leaves_channel_that_sends_no_headers_in_time(self) -> None:
         self._set_first_output_timeouts({"gpt-5.5": 0.05})
         self._configure_responses_stream_channels("primary", "backup")
+        slow_primary = _FakeSseResponse(_ok_stream_events("resp_primary_slow"))
         upstream_client = _DelayedStreamClient(
-            [_FakeSseResponse(_ok_stream_events("resp_backup_fast"))],
-            delays=[5.0, 0],
+            # Handed out as each send finishes, so the backup's comes first.
+            [_FakeSseResponse(_ok_stream_events("resp_backup_fast")), slow_primary],
+            delays=[0.3, 0],
         )
 
         started = time.monotonic()
         response, add_usage = await self._post_responses_stream(upstream_client)
 
-        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertLess(time.monotonic() - started, 0.25)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn("resp_backup_fast", response.text)
-        self.assertEqual(upstream_client.cancelled, 1)
+        self.assertNotIn("resp_primary_slow", response.text)
+        # The slow request is left to finish upstream, not cut.
+        await self._wait_for_abandoned_streams()
+        self.assertEqual(upstream_client.cancelled, 0)
+        self.assertTrue(slow_primary.read_to_end)
+        self.assertTrue(slow_primary.closed)
         self.assertTrue(self._channel_cooling_down("ch_stream_primary"))
         usage_kwargs = add_usage.await_args.kwargs
         self.assertEqual(usage_kwargs["channel_id"], "ch_stream_backup")
@@ -2956,16 +2974,35 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
     async def test_responses_stream_leaves_channel_whose_output_stalls_after_headers(self) -> None:
         self._set_first_output_timeouts({"gpt-5.5": 0.1})
         self._configure_responses_stream_channels("primary", "backup")
-        stalled = _FakeSseResponse(_ok_stream_events("resp_primary_stalled"), delays={1: 5.0})
+        stalled = _FakeSseResponse(_ok_stream_events("resp_primary_stalled"), delays={1: 0.4})
         upstream_client = _RecordingStreamClient([stalled, _FakeSseResponse(_ok_stream_events("resp_backup_ok"))])
 
         started = time.monotonic()
         response, _add_usage = await self._post_responses_stream(upstream_client)
 
-        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertLess(time.monotonic() - started, 0.35)
         self.assertIn("resp_backup_ok", response.text)
         self.assertNotIn("resp_primary_stalled", response.text)
+        # Still being read to its end in the background when the answer is out.
+        self.assertFalse(stalled.closed)
+        await self._wait_for_abandoned_streams()
+        self.assertTrue(stalled.read_to_end)
         self.assertTrue(stalled.closed)
+
+    async def test_responses_stream_cuts_slow_channel_at_once_when_draining_is_off(self) -> None:
+        self._set_first_output_timeouts({"gpt-5.5": 0.1})
+        self._configure_responses_stream_channels("primary", "backup")
+        original = settings.abandoned_stream_drain_seconds
+        settings.abandoned_stream_drain_seconds = 0
+        self.addCleanup(setattr, settings, "abandoned_stream_drain_seconds", original)
+        stalled = _FakeSseResponse(_ok_stream_events("resp_primary_stalled"), delays={1: 5.0})
+        upstream_client = _RecordingStreamClient([stalled, _FakeSseResponse(_ok_stream_events("resp_backup_ok"))])
+
+        response, _add_usage = await self._post_responses_stream(upstream_client)
+
+        self.assertIn("resp_backup_ok", response.text)
+        self.assertTrue(stalled.closed)
+        self.assertFalse(stalled.read_to_end)
 
     async def test_responses_stream_keeps_waiting_when_no_other_channel_exists(self) -> None:
         self._set_first_output_timeouts({"gpt-5.5": 0.05})
@@ -3097,18 +3134,24 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
     async def test_chat_stream_leaves_channel_that_sends_no_headers_in_time(self) -> None:
         self._set_first_output_timeouts({"gpt-5.5": 0.05})
         self._configure_responses_stream_channels("primary", "backup", endpoint="chat/completions")
+        slow_primary = _FakeSseResponse(_ok_stream_events("resp_chat_primary_slow", "SLOW"))
         upstream_client = _DelayedStreamClient(
-            [_FakeSseResponse(_ok_stream_events("resp_chat_backup"))],
-            delays=[5.0, 0],
+            # Handed out as each send finishes, so the backup's comes first.
+            [_FakeSseResponse(_ok_stream_events("resp_chat_backup")), slow_primary],
+            delays=[0.3, 0],
         )
 
         started = time.monotonic()
         response, add_usage = await self._post_chat_stream(upstream_client)
 
-        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertLess(time.monotonic() - started, 0.25)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn('"content": "OK"', response.text)
-        self.assertEqual(upstream_client.cancelled, 1)
+        self.assertNotIn("SLOW", response.text)
+        await self._wait_for_abandoned_streams()
+        self.assertEqual(upstream_client.cancelled, 0)
+        self.assertTrue(slow_primary.read_to_end)
+        self.assertTrue(slow_primary.closed)
         self.assertEqual(add_usage.await_args.kwargs["route_reason"], "channel_fallback:upstream_first_output_timeout")
 
     async def test_chat_stream_records_channel_failure_when_upstream_drops_mid_output(self) -> None:

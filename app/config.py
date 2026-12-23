@@ -167,6 +167,13 @@ class Settings(BaseSettings):
     upstream_first_output_timeout_seconds: float = 0.0
     upstream_first_output_timeouts: str = ""
     upstream_high_effort_first_output_timeout_seconds: float = 0.0
+    # A stream we stop waiting for (slow first output, client gone before any
+    # output) is read to its end in the background, for at most this many
+    # seconds, instead of being cut. Many relays bill a request that is cut
+    # before its usage arrives for the whole input at the uncached price.
+    # 0 cuts it at once. At most `abandoned_stream_drain_max` run at a time.
+    abandoned_stream_drain_seconds: float = 300.0
+    abandoned_stream_drain_max: int = 200
     key_cache_ttl: int = 30
     key_cache_max: int = 10000
     response_cache_ttl: int = 300

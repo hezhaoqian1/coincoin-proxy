@@ -69,10 +69,16 @@ class _FakeEventStreamResponse:
         self.headers = {"content-type": "text/event-stream", **(headers or {})}
         self._body = body
         self._closed = False
+        self._read_to_end = False
 
     async def aiter_lines(self):
         for line in self._lines:
             yield line
+        self._read_to_end = True
+
+    async def aiter_raw(self):
+        async for line in self.aiter_lines():
+            yield (line + "\n").encode("utf-8")
 
     async def aread(self):
         if self._body is None:
@@ -113,6 +119,13 @@ class _SlowEventStreamResponse(_FakeEventStreamResponse):
         await asyncio.sleep(self.delay)
         for line in self._lines:
             yield line
+        self._read_to_end = True
+
+
+async def _wait_for_abandoned_streams() -> None:
+    drains = list(proxy_module._abandoned_stream_drains)
+    if drains:
+        await asyncio.wait(drains, timeout=5)
 
 
 class _SlowAnthropicEventStreamResponse(_FakeAnthropicEventStreamResponse):
@@ -3577,7 +3590,7 @@ class AnthropicCompatTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_streaming_messages_switches_channel_when_first_output_times_out(self):
         self._configure_gpt_fallback_channels()
-        slow_primary = _SlowEventStreamResponse(self._gpt_ok_lines("SLOW"), delay=5)
+        slow_primary = _SlowEventStreamResponse(self._gpt_ok_lines("SLOW"), delay=0.4)
         stream_client = _RecordingStreamClient(
             [slow_primary, _FakeEventStreamResponse(self._gpt_ok_lines("OK"))]
         )
@@ -3590,6 +3603,11 @@ class AnthropicCompatTests(unittest.IsolatedAsyncioTestCase):
                 response = await self._post_streaming_messages(stream_client, model="gpt-5.5", add_usage=add_usage)
             finally:
                 record_failure.stop()
+            # The slow request is left to finish upstream, not cut: a relay
+            # bills a request cut before its usage for the whole input.
+            self.assertFalse(slow_primary._closed)
+            await _wait_for_abandoned_streams()
+            self.assertTrue(slow_primary._read_to_end)
 
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn('"text":"OK"', response.text)
@@ -3612,18 +3630,24 @@ class AnthropicCompatTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_streaming_messages_switches_channel_when_response_headers_time_out(self):
         self._configure_gpt_fallback_channels()
+        slow_primary = _FakeEventStreamResponse(self._gpt_ok_lines("SLOW"))
         stream_client = _SlowHeadersStreamClient(
-            [_FakeEventStreamResponse(self._gpt_ok_lines("SLOW")), _FakeEventStreamResponse(self._gpt_ok_lines("OK"))],
-            header_delays=[5, 0],
+            # Handed out as each send finishes, so the backup's comes first.
+            [_FakeEventStreamResponse(self._gpt_ok_lines("OK")), slow_primary],
+            header_delays=[0.3, 0],
         )
         add_usage = AsyncMock()
 
         with patch.object(settings, "upstream_first_output_timeout_seconds", 0.05):
             response = await self._post_streaming_messages(stream_client, model="gpt-5.5", add_usage=add_usage)
+            await _wait_for_abandoned_streams()
 
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn('"text":"OK"', response.text)
-        self.assertEqual(stream_client.cancelled_sends, 1)
+        self.assertNotIn("SLOW", response.text)
+        self.assertEqual(stream_client.cancelled_sends, 0)
+        self.assertTrue(slow_primary._read_to_end)
+        self.assertTrue(slow_primary._closed)
         self.assertEqual(add_usage.await_args_list[0].kwargs["status_code"], 504)
         self.assertEqual(add_usage.await_args_list[1].kwargs["channel_id"], "ch_gpt_backup")
 

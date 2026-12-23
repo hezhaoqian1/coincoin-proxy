@@ -49,7 +49,7 @@ from .proxy import (
     _is_local_pool_timeout, _record_upstream_transport_failure,
     _upstream_transport_status_code,
     _RESPONSES_STREAM_TERMINAL_EVENTS, _ResponsesStreamPrefetch, _UpstreamChunkReader,
-    _discard_stream_send, _first_output_timeout_seconds, _iter_prefetched_sse_lines,
+    _abandon_stream, _first_output_timeout_seconds, _iter_prefetched_sse_lines,
     _hold_stream_for_first_output, _rate_limit_cooldown_seconds, _record_responses_stream_outcome,
     _responses_stream_outcome, _upstream_error_object, _upstream_transport_error_code,
     _wait_for_stream_send,
@@ -2010,8 +2010,13 @@ async def chat_completions(request: Request, db: AsyncSession = Depends(get_db))
                 upstream = None
                 if first_output_deadline is not None:
                     upstream = await _wait_for_stream_send(send_task, first_output_deadline - time.monotonic())
-                    if upstream is None and _leave_slow_channel(used_cfg):
-                        await _discard_stream_send(send_task)
+                    slow_cfg = used_cfg
+                    if upstream is None and _leave_slow_channel(slow_cfg):
+                        await _abandon_stream(
+                            send_task=send_task,
+                            channel_id=getattr(slow_cfg, "channel_id", ""),
+                            reason="upstream_first_output_timeout",
+                        )
                         continue
                 if upstream is None:
                     upstream = await send_task
@@ -2114,15 +2119,22 @@ async def chat_completions(request: Request, db: AsyncSession = Depends(get_db))
             if status_code >= 400 or (failover_window <= 0 and first_output_deadline is None):
                 prefetch = _ResponsesStreamPrefetch()
                 break
+            slow_cfg = used_cfg
             prefetch = await _hold_stream_for_first_output(
                 reader,
                 window_seconds=failover_window,
                 first_output_deadline=first_output_deadline,
-                leave_slow_channel=lambda: _leave_slow_channel(used_cfg),
+                leave_slow_channel=lambda: _leave_slow_channel(slow_cfg),
             )
             if prefetch is None:
-                reader.cancel()
-                await upstream.aclose()
+                chunks, pending_read = reader.detach()
+                await _abandon_stream(
+                    upstream=upstream,
+                    pending=pending_read,
+                    rest=chunks,
+                    channel_id=getattr(slow_cfg, "channel_id", ""),
+                    reason="upstream_first_output_timeout",
+                )
                 continue
             if prefetch.timed_out or not prefetch.failure_code:
                 break
