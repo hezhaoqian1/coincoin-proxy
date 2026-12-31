@@ -2106,17 +2106,27 @@ UPSTREAM_PRIVATE_RESPONSE_HEADER_PREFIXES = (
     "x-ratelimit-",
 )
 
+# The only upstream response headers a client may see. An allowlist, because
+# relays name themselves in headers of their own (version, request id, account
+# quota) and a new one would slip past any list of known names.
+CLIENT_VISIBLE_UPSTREAM_HEADERS = frozenset({
+    "cache-control",
+    "content-disposition",
+    "content-language",
+    "content-type",
+    "retry-after",
+    "retry-after-ms",
+    "x-accel-buffering",
+    "x-reasoning-included",
+    "x-should-retry",
+})
+
 IMAGE_EDIT_FILE_FIELDS = frozenset({"image", "image[]", "mask", "mask[]"})
 
 
 def filter_headers(headers: Dict[str, str]) -> Dict[str, str]:
-    def _allowed(name: str) -> bool:
-        lowered = name.lower()
-        if lowered in HOP_BY_HOP_HEADERS or lowered in UPSTREAM_PRIVATE_RESPONSE_HEADERS:
-            return False
-        return not any(lowered.startswith(prefix) for prefix in UPSTREAM_PRIVATE_RESPONSE_HEADER_PREFIXES)
-
-    return {k: v for k, v in headers.items() if _allowed(k)}
+    """Keep only the upstream response headers that are safe to pass to a client."""
+    return {k: v for k, v in headers.items() if k.lower() in CLIENT_VISIBLE_UPSTREAM_HEADERS}
 
 
 def extract_upstream_request_id(headers) -> str:
@@ -3804,7 +3814,7 @@ async def _proxy_responses_payload(
             return _openai_error_response(
                 str(exc),
                 error_type="server_error",
-                code="gemini_cpa_channel_cooling_down",
+                code="model_cooling_down",
                 status_code=503,
             )
         if cpa_channel is not None:
@@ -4894,7 +4904,7 @@ async def _proxy_images_generations_payload(
             return _openai_error_response(
                 str(exc),
                 error_type="server_error",
-                code="gemini_cpa_channel_cooling_down",
+                code="model_cooling_down",
                 status_code=503,
             )
         upstream_payload = gemini_cpa.build_image_generation_payload(payload, cpa_channel.provider_model)
@@ -5370,7 +5380,7 @@ async def _proxy_images_edits_form(
             return _openai_error_response(
                 str(exc),
                 error_type="server_error",
-                code="gemini_cpa_channel_cooling_down",
+                code="model_cooling_down",
                 status_code=503,
             )
         try:

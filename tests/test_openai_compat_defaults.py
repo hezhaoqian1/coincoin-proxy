@@ -6663,7 +6663,6 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("coincoin_provider", payload["data"][0])
         models_by_id = {item["id"]: item for item in payload["data"]}
         self.assertEqual(models_by_id["gpt-5.5"]["coincoin_billable_sku"], "gpt-5.5")
-        self.assertEqual(models_by_id["gpt-5.5"]["coincoin_delivery_lane"], "legacy")
         self.assertEqual(models_by_id["gpt-5.5"]["coincoin_metadata"], {})
         self.assertEqual(models_by_id["gpt-6-sol"]["coincoin_price_input_per_million"], 200)
         self.assertEqual(models_by_id["gpt-6-sol"]["coincoin_price_output_per_million"], 1000)
@@ -6679,17 +6678,13 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(models_by_id["text-embedding-3-small"]["coincoin_capabilities"], ["embeddings"])
         self.assertEqual(models_by_id["text-embedding-3-small"]["coincoin_billable_sku"], "azure-text-embedding-3-small")
         self.assertEqual(models_by_id["text-embedding-3-small"]["coincoin_default_for"], ["embedding"])
-        self.assertEqual(models_by_id["text-embedding-3-small"]["coincoin_delivery_lane"], "upstream_direct")
         self.assertEqual(models_by_id["gpt-image-2"]["coincoin_capabilities"], ["images/generations", "images/edits"])
         self.assertEqual(models_by_id["gpt-image-2"]["coincoin_billable_sku"], "openai-image")
         self.assertEqual(models_by_id["gpt-image-2"]["coincoin_default_for"], ["image"])
-        self.assertEqual(models_by_id["gpt-image-2"]["coincoin_delivery_lane"], "upstream_direct")
         self.assertEqual(models_by_id["gemini-fast"]["coincoin_capabilities"], ["chat/completions", "responses"])
         self.assertEqual(models_by_id["gemini-fast"]["coincoin_billable_sku"], "gemini-fast")
-        self.assertEqual(models_by_id["gemini-fast"]["coincoin_delivery_lane"], "cpa_gemini")
         self.assertEqual(models_by_id["gemini-image"]["coincoin_capabilities"], ["images/generations", "images/edits"])
         self.assertEqual(models_by_id["gemini-image"]["coincoin_default_for"], [])
-        self.assertEqual(models_by_id["gemini-image"]["coincoin_delivery_lane"], "cpa_gemini")
 
     async def test_models_endpoint_hides_user_specific_backend_overrides(self) -> None:
         fake_user = SimpleNamespace(
@@ -6844,7 +6839,7 @@ class OpenAICompatDefaultsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["coincoin_capabilities"], ["chat/completions", "responses"])
         self.assertEqual(payload["coincoin_billable_sku"], "gemini-fast")
         self.assertEqual(payload["coincoin_routing_mode"], "direct")
-        self.assertEqual(payload["coincoin_delivery_lane"], "cpa_gemini")
+        self.assertNotIn("coincoin_delivery_lane", payload)
         self.assertEqual(payload["coincoin_price_cached_input_per_million"], 0.0)
         self.assertNotIn("coincoin_provider_model", payload)
         self.assertNotIn("coincoin_provider", payload)

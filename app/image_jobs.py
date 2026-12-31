@@ -637,7 +637,7 @@ async def _process_image_generation_job(job_id: str) -> None:
                 )
                 upstream_payload_json, failure_code, failure_message = _parse_upstream_json_response(upstream)
         except gemini_cpa.GeminiCpaChannelUnavailable as exc:
-            await _mark_job_failed(job_id, code="gemini_cpa_channel_cooling_down", message=str(exc))
+            await _mark_job_failed(job_id, code="model_cooling_down", message=str(exc))
             return
         except httpx.TransportError as exc:
             if attempt_cpa_channel is not None:

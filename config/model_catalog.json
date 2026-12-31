@@ -215,7 +215,7 @@
       "metadata": {
         "display_name": "Grok 4.5",
         "version": "grok-4.5",
-        "description": "xAI reasoning model exposed through a configured provider channel.",
+        "description": "xAI reasoning model.",
         "context_length": 500000,
         "supported_parameters": ["stream", "reasoning_effort", "tools", "vision"],
         "thinking": {
@@ -239,7 +239,7 @@
       "metadata": {
         "display_name": "Grok 4.6",
         "version": "grok-4.6",
-        "description": "xAI Grok 4.6 exposed through a configured provider channel.",
+        "description": "xAI Grok 4.6.",
         "context_length": 500000,
         "supported_parameters": ["stream", "reasoning_effort", "tools", "vision"],
         "thinking": {
@@ -294,7 +294,7 @@
       "metadata": {
         "display_name": "DeepSeek V4 Pro",
         "version": "deepseek-v4-pro",
-        "description": "DeepSeek reasoning and coding model exposed through a configured New API provider channel.",
+        "description": "DeepSeek reasoning and coding model.",
         "context_length": 128000,
         "supported_parameters": ["stream", "tools"],
         "preferred_api_backend": "responses",
@@ -330,7 +330,7 @@
       "metadata": {
         "display_name": "DeepSeek V4 Flash",
         "version": "deepseek-v4-flash",
-        "description": "Fast DeepSeek reasoning and coding model exposed through a configured New API provider channel.",
+        "description": "Fast DeepSeek reasoning and coding model.",
         "context_length": 128000,
         "supported_parameters": ["stream", "tools"],
         "preferred_api_backend": "responses",
@@ -503,7 +503,7 @@
       "metadata": {
         "display_name": "Claude Fable 5.2",
         "version": "Claude Fable 5.2",
-        "description": "Anthropic's most capable widely released model for demanding reasoning and long-horizon agentic work, routed through native Anthropic Messages channels.",
+        "description": "Anthropic's most capable widely released model for demanding reasoning and long-horizon agentic work.",
         "provider_protocol": "anthropic_messages",
         "context_length": 1000000,
         "max_completion_tokens": 128000,
@@ -534,7 +534,7 @@
       "metadata": {
         "display_name": "Claude Fable 5.1",
         "version": "Claude Fable 5.1",
-        "description": "Anthropic's model for demanding reasoning and long-horizon agentic work, routed through Anthropic-compatible provider channels.",
+        "description": "Anthropic's model for demanding reasoning and long-horizon agentic work.",
         "provider_protocol": "anthropic_messages",
         "context_length": 1000000,
         "max_completion_tokens": 128000,
@@ -558,7 +558,7 @@
       "metadata": {
         "display_name": "Claude Fable 5",
         "version": "Claude Fable 5",
-        "description": "Anthropic native Claude Messages model routed through Anthropic-compatible provider channels.",
+        "description": "Anthropic native Claude Messages model.",
         "provider_protocol": "anthropic_messages",
         "context_length": 1000000,
         "max_completion_tokens": 128000,
@@ -754,7 +754,7 @@
       "metadata": {
         "display_name": "Claude Sonnet 5.6",
         "version": "Claude Sonnet 5.6",
-        "description": "Anthropic's latest Sonnet model combining speed and intelligence for coding, agent, and enterprise work, routed through native Anthropic Messages channels.",
+        "description": "Anthropic's latest Sonnet model combining speed and intelligence for coding, agent, and enterprise work.",
         "provider_protocol": "anthropic_messages",
         "context_length": 1000000,
         "max_completion_tokens": 128000,
@@ -787,7 +787,7 @@
       "metadata": {
         "display_name": "Claude Sonnet 5.5",
         "version": "Claude Sonnet 5.5",
-        "description": "Anthropic model balancing speed and intelligence, routed through native Anthropic Messages channels.",
+        "description": "Anthropic model balancing speed and intelligence.",
         "provider_protocol": "anthropic_messages",
         "context_length": 1000000,
         "max_completion_tokens": 128000,
@@ -823,7 +823,7 @@
       "metadata": {
         "display_name": "Claude Haiku 5.5",
         "version": "Claude Haiku 5.5",
-        "description": "Anthropic's fastest model for high-volume, latency-sensitive work, routed through native Anthropic Messages channels.",
+        "description": "Anthropic's fastest model for high-volume, latency-sensitive work.",
         "provider_protocol": "anthropic_messages",
         "context_length": 1000000,
         "max_completion_tokens": 128000,
@@ -1144,7 +1144,7 @@
       "metadata": {
         "display_name": "Claude Opus 5.6",
         "version": "Claude Opus 5.6",
-        "description": "Anthropic's latest Opus model for long-running agentic coding and knowledge work, routed through native Anthropic Messages channels.",
+        "description": "Anthropic's latest Opus model for long-running agentic coding and knowledge work.",
         "provider_protocol": "anthropic_messages",
         "context_length": 1000000,
         "max_completion_tokens": 128000,

@@ -731,7 +731,6 @@ function ImageWorkspace({
     const modelId = customModel.trim() || selectedModel
     const { loading, error, statusText, resultImages } = runState
     const isGoogleImageModel = String(selectedModelInfo?.owned_by || '').toLowerCase() === 'google'
-        || String(selectedModelInfo?.coincoin_delivery_lane || '').toLowerCase().includes('gemini')
 
     const handleReferenceChange = (event) => {
         const files = Array.from(event.target.files || []).slice(0, 8)

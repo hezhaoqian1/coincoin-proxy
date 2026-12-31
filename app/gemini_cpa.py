@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, List, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 from .config import settings
@@ -229,7 +229,7 @@ def select_channel(public_model: Any, backend: Any) -> GeminiCpaChannel:
         soonest = min(_cooldown_until(channel.channel_id) for channel in configured)
         retry_after = max(1, int(soonest - time.time()))
         raise GeminiCpaChannelUnavailable(
-            f"All Gemini CPA channels for {getattr(public_model, 'public_id', '')} are cooling down. "
+            f"{getattr(public_model, 'public_id', '')} is temporarily unavailable. "
             f"Retry after {retry_after}s."
         )
 
@@ -612,8 +612,3 @@ def translate_image_response(data: Dict[str, Any]) -> Dict[str, Any]:
         "created": int(data.get("created") or time.time()) if isinstance(data, dict) else int(time.time()),
         "data": output_images,
     }
-
-
-def iter_channel_debug_headers(channel: GeminiCpaChannel) -> Iterable[Tuple[str, str]]:
-    yield ("x-coincoin-gemini-channel", channel.channel_id)
-    yield ("x-coincoin-gemini-provider-model", channel.provider_model)
