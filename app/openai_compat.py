@@ -84,6 +84,9 @@ from .referral import (
 
 
 router = APIRouter(prefix="/v1", tags=["openai-compat"])
+
+# Created by the startup index migrations in app/main.py.
+USAGE_SUMMARY_INDEX = "ix_request_logs_user_created_usage_cover"
 _compat_logger = logging.getLogger("coincoin.compat")
 
 
@@ -543,6 +546,31 @@ def _parse_usage_datetime_filter(value: Optional[str], *, is_end: bool = False):
         return None, False
 
 
+# /v1/models needs no key, and catalog metadata also holds upstream URLs, channel
+# ids and purchase prices. Only the keys listed here are published.
+PUBLIC_MODEL_METADATA_KEYS = frozenset({
+    "client_family",
+    "compat_alias",
+    "compat_family",
+    "context_length",
+    "description",
+    "display_name",
+    "max_completion_tokens",
+    "official_model_source",
+    "official_price_checked_at",
+    "official_price_model",
+    "official_price_source",
+    "output_resolution",
+    "preferred_api_backend",
+    "ratio_support",
+    "reference_support",
+    "supported_parameters",
+    "thinking",
+    "tier",
+    "version",
+})
+
+
 def _serialize_public_model(public_model) -> Dict[str, Any]:
     default_for = []
     if public_model.public_id == model_registry.default_text_model_id:
@@ -571,9 +599,10 @@ def _serialize_public_model(public_model) -> Dict[str, Any]:
         "coincoin_capabilities": list(public_model.capabilities),
         "coincoin_billable_sku": public_model.billable_sku,
         "coincoin_routing_mode": public_model.routing_mode,
-        "coincoin_delivery_lane": public_model.delivery_lane,
         "coincoin_default_for": default_for,
-        "coincoin_metadata": dict(public_model.metadata or {}),
+        "coincoin_metadata": {
+            key: value for key, value in (public_model.metadata or {}).items() if key in PUBLIC_MODEL_METADATA_KEYS
+        },
         "coincoin_price_input_per_million": public_model.price_input_per_million,
         "coincoin_price_cached_input_per_million": cached_input_price,
         "coincoin_price_cache_creation_input_per_million": cache_creation_input_price,
@@ -748,13 +777,12 @@ async def get_usage(
 
     where = and_(*conditions)
 
-    count_result = await db.execute(
-        select(func.count()).select_from(RequestLog).where(where)
-    )
-    total = count_result.scalar() or 0
-
+    # Every column used here, filters included, is in USAGE_SUMMARY_INDEX, so the
+    # totals come from the index alone. Adding a column outside it turns this into
+    # one row lookup per request, which takes 15s+ for accounts with 100k+ requests.
     summary_result = await db.execute(
         select(
+            func.count().label("total"),
             func.coalesce(func.sum(RequestLog.cost_cents), 0).label("cost_cents"),
             func.coalesce(func.sum(RequestLog.input_tokens), 0).label("input_tokens"),
             func.coalesce(func.sum(RequestLog.output_tokens), 0).label("output_tokens"),
@@ -764,7 +792,13 @@ async def get_usage(
             func.coalesce(func.sum(RequestLog.image_count), 0).label("image_count"),
             func.coalesce(func.sum(RequestLog.video_count), 0).label("video_count"),
             func.coalesce(func.sum(RequestLog.usage_unit_count), 0).label("usage_unit_count"),
-        ).where(where)
+        )
+        .where(where)
+        # An optimizer hint, not FORCE INDEX: MySQL ignores it if the index is missing.
+        .prefix_with(
+            f"/*+ INDEX({RequestLog.__tablename__} {USAGE_SUMMARY_INDEX}) */",
+            dialect="mysql",
+        )
     )
     summary_row = summary_result.first()
 
@@ -776,23 +810,31 @@ async def get_usage(
             return int(mapping[key] or 0)
         return int(summary_row[index] or 0)
 
-    summary_cost_cents = _summary_value(0, "cost_cents")
-    summary_input_tokens = _summary_value(1, "input_tokens")
-    summary_output_tokens = _summary_value(2, "output_tokens")
-    summary_cached_tokens = _summary_value(3, "cached_tokens")
-    summary_cache_read_tokens = _summary_value(4, "cache_read_tokens")
-    summary_cache_creation_tokens = _summary_value(5, "cache_creation_tokens")
-    summary_image_count = _summary_value(6, "image_count")
-    summary_video_count = _summary_value(7, "video_count")
-    summary_usage_unit_count = _summary_value(8, "usage_unit_count")
+    total = _summary_value(0, "total")
+    summary_cost_cents = _summary_value(1, "cost_cents")
+    summary_input_tokens = _summary_value(2, "input_tokens")
+    summary_output_tokens = _summary_value(3, "output_tokens")
+    summary_cached_tokens = _summary_value(4, "cached_tokens")
+    summary_cache_read_tokens = _summary_value(5, "cache_read_tokens")
+    summary_cache_creation_tokens = _summary_value(6, "cache_creation_tokens")
+    summary_image_count = _summary_value(7, "image_count")
+    summary_video_count = _summary_value(8, "video_count")
+    summary_usage_unit_count = _summary_value(9, "usage_unit_count")
     summary_cache_read_tokens = max(summary_cache_read_tokens, summary_cached_tokens)
 
-    result = await db.execute(
-        select(RequestLog)
+    # Pick the page's ids first so a deep offset skips index entries, not full rows.
+    page_ids = (
+        select(RequestLog.id)
         .where(where)
         .order_by(RequestLog.created_at.desc())
         .limit(limit)
         .offset(offset)
+        .subquery()
+    )
+    result = await db.execute(
+        select(RequestLog)
+        .join(page_ids, RequestLog.id == page_ids.c.id)
+        .order_by(RequestLog.created_at.desc())
     )
     logs = result.scalars().all()
 
@@ -836,7 +878,6 @@ async def get_usage(
                 "cost_usd": log.cost_cents / 100,
                 "duration_ms": log.duration_ms,
                 "status_code": log.status_code,
-                "route_reason": getattr(log, "route_reason", ""),
                 **serialize_server_side_tool_usage(
                     getattr(log, "server_side_tool_usage_details", None) or {}
                 ),
@@ -2651,7 +2692,7 @@ async def _proxy_gemini_cpa_chat_completions(
     try:
         channel = gemini_cpa.select_channel(public_model, used_cfg)
     except gemini_cpa.GeminiCpaChannelUnavailable as exc:
-        return openai_error(str(exc), "server_error", code="gemini_cpa_channel_cooling_down", status_code=503)
+        return openai_error(str(exc), "server_error", code="model_cooling_down", status_code=503)
 
     send_payload = dict(payload)
     send_payload["model"] = channel.provider_model
@@ -2679,8 +2720,6 @@ async def _proxy_gemini_cpa_chat_completions(
 
     response_headers = filter_headers(dict(upstream.headers))
     response_headers.pop("content-length", None)
-    for header_name, header_value in gemini_cpa.iter_channel_debug_headers(channel):
-        response_headers.setdefault(header_name, header_value)
     content_type = upstream.headers.get("content-type", "application/json")
     upstream_request_id = extract_upstream_request_id(upstream.headers)
 

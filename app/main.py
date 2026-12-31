@@ -293,6 +293,14 @@ async def _run_migrations(conn):
         ("coincoin_request_logs", "ix_request_logs_created_at", "CREATE INDEX ix_request_logs_created_at ON coincoin_request_logs (created_at)"),
         ("coincoin_request_logs", "ix_request_logs_created_model", "CREATE INDEX ix_request_logs_created_model ON coincoin_request_logs (created_at, model)"),
         ("coincoin_request_logs", "ix_request_logs_api_key_created_cover", "CREATE INDEX ix_request_logs_api_key_created_cover ON coincoin_request_logs (api_key_id, created_at, cost_cents)"),
+        # Covers GET /v1/usage totals: user and date first, then its other filters, then every summed column.
+        (
+            "coincoin_request_logs",
+            "ix_request_logs_user_created_usage_cover",
+            "CREATE INDEX ix_request_logs_user_created_usage_cover ON coincoin_request_logs "
+            "(user_id, created_at, api_key_id, status_code, endpoint, cost_cents, input_tokens, output_tokens, "
+            "cached_tokens, cache_read_tokens, cache_creation_tokens, image_count, video_count, usage_unit_count)",
+        ),
         ("coincoin_payment_orders", "ix_payment_orders_confirmed_at", "CREATE INDEX ix_payment_orders_confirmed_at ON coincoin_payment_orders (confirmed_at)"),
         ("coincoin_api_keys", "ix_api_keys_created_at", "CREATE INDEX ix_api_keys_created_at ON coincoin_api_keys (created_at)"),
         ("coincoin_image_jobs", "ix_image_jobs_status_created", "CREATE INDEX ix_image_jobs_status_created ON coincoin_image_jobs (status, created_at)"),

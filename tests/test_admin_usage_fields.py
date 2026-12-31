@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import HTTPException
+from sqlalchemy.dialects import mysql
+from sqlalchemy.sql import visitors
 
 from app.main import app
 import app.main as main_module
@@ -23,6 +25,7 @@ import app.payment as payment_module
 import app.proxy as proxy_module
 import app.webhook as webhook_module
 import app.openai_compat as openai_module
+from app.models import RequestLog
 from app.payment_common import quote_payment_cents
 from app.router import registry as model_registry
 from app.schemas import AdminProviderChannelCreate, AdminProviderChannelUpdate
@@ -2776,13 +2779,12 @@ function createApp(fetchImpl) {
             cost_cents=1,
             duration_ms=1200,
             status_code=200,
-            route_reason="catalog:gpt-5.4",
+            route_reason="catalog:gpt-5.4:channel:ch_secret",
             server_side_tool_usage_details={"web_search_calls": 4, "x_search_calls": 1},
         )
         fake_db = _FakeDB(
             execute_results=[
-                _FakeScalarResult(1),
-                _FakeSummaryResult((1, 10, 5, 0, 0, 0, 0, 0, 15)),
+                _FakeSummaryResult((1, 1, 10, 5, 0, 0, 0, 0, 0, 15)),
                 _FakeScalarsResult([log]),
             ]
         )
@@ -2800,6 +2802,8 @@ function createApp(fetchImpl) {
         self.assertEqual(payload["summary"]["cache_read_tokens"], 0)
         self.assertEqual(payload["summary"]["cache_creation_tokens"], 0)
         self.assertEqual(payload["data"][0]["api_key_id"], "k_selected")
+        self.assertNotIn("route_reason", payload["data"][0])
+        self.assertNotIn("ch_secret", json.dumps(payload))
         self.assertEqual(payload["data"][0]["server_side_tool_usage_details"]["web_search_calls"], 4)
         self.assertEqual(payload["data"][0]["num_server_side_tools_used"], 5)
         self.assertNotIn("provider_model", payload["data"][0])
@@ -2829,8 +2833,7 @@ function createApp(fetchImpl) {
         )
         fake_db = _FakeDB(
             execute_results=[
-                _FakeScalarResult(3500),
-                _FakeSummaryResult((85, 1_200_000, 116_675, 400_000, 0, 12_345, 3, 0, 1_316_675)),
+                _FakeSummaryResult((3500, 85, 1_200_000, 116_675, 400_000, 0, 12_345, 3, 0, 1_316_675)),
                 _FakeScalarsResult([log]),
             ]
         )
@@ -2863,8 +2866,7 @@ function createApp(fetchImpl) {
         user = SimpleNamespace(id="u_1")
         fake_db = _FakeDB(
             execute_results=[
-                _FakeScalarResult(0),
-                _FakeSummaryResult((0, 0, 0, 0, 0, 0, 0, 0, 0)),
+                _FakeSummaryResult((0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
                 _FakeScalarsResult([]),
             ]
         )
@@ -2886,8 +2888,7 @@ function createApp(fetchImpl) {
         user = SimpleNamespace(id="u_1")
         fake_db = _FakeDB(
             execute_results=[
-                _FakeScalarResult(0),
-                _FakeSummaryResult((0, 0, 0, 0, 0, 0, 0, 0, 0)),
+                _FakeSummaryResult((0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
                 _FakeScalarsResult([]),
             ]
         )
@@ -2906,6 +2907,50 @@ function createApp(fetchImpl) {
         params = list(compiled.params.values())
         self.assertIn(datetime(2026, 5, 2, 16, 0), params)
         self.assertIn(datetime(2026, 5, 3, 16, 0), params)
+
+    async def test_usage_totals_only_read_columns_in_the_covering_index(self) -> None:
+        """A column outside the index makes MySQL read every request row again."""
+        executed = []
+
+        class _Conn:
+            async def execute(self, statement):
+                executed.append(str(statement))
+
+        await main_module._run_migrations(_Conn())
+        ddl = next(sql for sql in executed if f"CREATE INDEX {openai_module.USAGE_SUMMARY_INDEX} " in sql)
+        indexed = {name.strip() for name in ddl[ddl.index("(") + 1 : ddl.rindex(")")].split(",")}
+        self.assertLessEqual(len(indexed), 16)  # MySQL's limit per index
+
+        fake_db = _FakeDB(
+            execute_results=[
+                _FakeSummaryResult((0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+                _FakeScalarsResult([]),
+            ]
+        )
+        with patch.object(openai_module, "authenticate_user", AsyncMock(return_value=SimpleNamespace(id="u_1"))):
+            await openai_module.get_usage(
+                SimpleNamespace(),
+                fake_db,
+                endpoint="responses",
+                status_code=200,
+                api_key_id="k_1",
+                start_date="2026-05-03",
+                end_date="2026-05-03",
+            )
+
+        totals_query = fake_db.queries[0]
+        used = {
+            element.name
+            for element in visitors.iterate(totals_query)
+            if getattr(element, "table", None) is RequestLog.__table__
+        }
+        self.assertIn("cost_cents", used)
+        self.assertIn("endpoint", used)
+        self.assertEqual(used - indexed, set())
+        self.assertIn(
+            f"/*+ INDEX(coincoin_request_logs {openai_module.USAGE_SUMMARY_INDEX}) */",
+            str(totals_query.compile(dialect=mysql.dialect())),
+        )
 
     async def test_summary_metrics_expose_images_today(self) -> None:
         fake_db = _FakeDB(scalar_results=[12, 10, 987654, 45, 6, 0, 999, 321])
